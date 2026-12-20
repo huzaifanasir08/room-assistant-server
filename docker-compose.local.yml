@@ -1,0 +1,9 @@
+# Local development only: publishes the API on every interface so an ESP32 on
+# the same LAN can reach it over plain HTTP. Never use this file on the VPS,
+# where Nginx terminates HTTPS in front of the 127.0.0.1 binding.
+#
+#   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d llm api
+services:
+  api:
+    ports: !override
+      - "8088:8000"

@@ -190,13 +190,43 @@ nginx -t
 systemctl reload nginx
 ```
 
-The existing firmware example in
-[firmware/esp32_s3_room_assistant/esp32_s3_room_assistant.ino](firmware/esp32_s3_room_assistant/esp32_s3_room_assistant.ino)
-still demonstrates heartbeat and test-message requests only. Assistant
-integration needs a client that sends a complete utterance, handles the
-response JSON/session ID, then fetches and plays the returned WAV. Its HTTPS
-certificate validation must remain enabled, and its request timeout must allow
-for local model processing.
+The firmware in
+[firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
+(v0.2.0) keeps the heartbeat and test-message requests and adds INMP441 capture.
+Over the serial monitor, `m` toggles a level meter, `r` records 5 seconds and
+prints sample, duration, byte and RMS figures, and `s` records 5 seconds and
+sends it to `/api/v1/assistant/turn`, printing the recognized text and reply.
+It does not yet fetch or play the reply WAV. HTTPS certificate validation stays
+on; plain HTTP is allowed only when `secrets.h` defines `ALLOW_INSECURE_LAN_HTTP`.
+The turn request waits up to 65 seconds for the reply (the `HTTPClient` maximum).
+
+Firmware wiring (ESP32-S3 N16R8): INMP441 SCK→GPIO5, WS→GPIO4, SD→GPIO6,
+L/R→GND. MAX98357A (not driven yet) BCLK→GPIO15, LRC→GPIO16, DIN→GPIO7. Arduino
+IDE board settings: ESP32S3 Dev Module, Flash Size 16MB, PSRAM "OPI PSRAM", USB
+CDC On Boot "Enabled".
+
+## Local development
+
+To test the firmware against a server on your own computer before deploying:
+
+1. Use a **local-only** device token in `.env`. The device talks to a local
+   server over plain HTTP, so the token crosses the LAN unencrypted; never reuse
+   the VPS token.
+2. Build, download the models, and start the stack with the local override,
+   which publishes port 8088 on all interfaces instead of `127.0.0.1`:
+
+   ```sh
+   docker compose build api
+   docker compose run -T --rm --no-deps --entrypoint python api scripts/download_models.py
+   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d llm api
+   ```
+
+3. On Windows, allow inbound TCP 8088 on the Private network profile only.
+4. In the firmware's `secrets.h`, set `BACKEND_BASE_URL` to
+   `http://<computer-LAN-IP>:8088`, define `ALLOW_INSECURE_LAN_HTTP`, and use
+   the same local token.
+
+Never use `docker-compose.local.yml` on the VPS.
 
 The Compose project has its own network and named volumes. Do not use global
 Docker cleanup commands; `docker compose down` stops only this project and
