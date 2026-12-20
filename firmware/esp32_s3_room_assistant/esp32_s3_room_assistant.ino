@@ -4,13 +4,17 @@
 #include <time.h>
 
 #include "backend.h"
+#include "listen.h"
 #include "mic.h"
+#include "relays.h"
 #include "secrets.h"
+#include "speaker.h"
+#include "voice_commands.h"
 
 // Arduino IDE board settings: ESP32S3 Dev Module, Flash Size 16MB,
 // PSRAM "OPI PSRAM", USB CDC On Boot "Enabled".
 
-constexpr const char* FIRMWARE_VERSION = "0.2.0";
+constexpr const char* FIRMWARE_VERSION = "0.6.0";
 
 constexpr unsigned long WIFI_RETRY_MS = 10000;
 constexpr unsigned long CLOCK_RETRY_MS = 60000;
@@ -21,6 +25,9 @@ constexpr unsigned long NTP_TIMEOUT_MS = 15000;
 constexpr uint32_t RECORD_SECONDS = 5;
 constexpr uint32_t METER_INTERVAL_MS = 250;
 
+// Declared before any function so the IDE's generated prototypes can use it.
+enum class RecordAction { StatsOnly, Upload, DumpToSerial };
+
 bool wifiAttempted = false;
 bool clockAttempted = false;
 bool clockReady = false;
@@ -28,6 +35,10 @@ bool testMessageSent = false;
 bool testAttempted = false;
 bool heartbeatAttempted = false;
 bool meterEnabled = false;
+// When on, every recording is also streamed over USB so tools/listen_monitor.py
+// can save it as a WAV. Off by default: the binary data garbles a plain
+// Serial Monitor.
+bool sendRecordingsToPc = false;
 unsigned long lastWifiAttempt = 0;
 unsigned long lastClockAttempt = 0;
 unsigned long lastTestAttempt = 0;
@@ -106,14 +117,65 @@ void sendHeartbeat() {
 
 void printHelp() {
   Serial.println("Commands:");
+  Serial.println("  t  hands-free listening on/off: speak, it prints what it heard");
+  Serial.println("  d  send each recording to the PC as audio (use tools/listen_monitor.py)");
+  Serial.println("  b  speaker test beep");
+  Serial.println("  c light <on|off|toggle>   c status   c polarity <low|high>");
+  Serial.println("  k  contact test: is the wire on GPIO15 connected to GND? (find NO/NC)");
+  Serial.println("  V<text>  treat text as recognized speech (e.g. Vturn on the light)");
+  Serial.println("  P<path>  play a reply WAV from the server (sent by tools/voice_client.py --esp)");
   Serial.println("  m  toggle level meter (RMS/peak every 250 ms)");
   Serial.println("  r  record 5 s and print stats (no upload)");
   Serial.println("  s  record 5 s, print stats, send to /api/v1/assistant/turn");
+  Serial.println("  w  record 5 s and dump raw PCM over USB (for tools/capture_wav.py)");
+  Serial.println("  x  print raw 32-bit I2S frames (wiring/timing check)");
+  Serial.println("  p  swap the SCK/WS pins     l  switch left/right mic slot");
   Serial.println("  +  more mic gain    -  less mic gain");
   Serial.println("  h  this help");
 }
 
-void recordAndReport(bool upload) {
+// A recognized device command is executed locally instead of playing the
+// language model's reply, which knows nothing about the relays.
+void sendTurnAndPlayReply(const int16_t* pcm, size_t sampleCount) {
+  TurnResult result;
+  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result) != 200) {
+    return;
+  }
+  if (handleVoiceCommand(result.recognizedText) == VoiceCommandResult::None &&
+      result.audioPath.length() > 0) {
+    playReplyAudio(result.audioPath);
+  }
+}
+
+String readCommandLine() {
+  String line = Serial.readStringUntil('\n');
+  line.trim();
+  return line;
+}
+
+// Plays a reply chosen by the PC (laptop-mic mode): "P/api/v1/assistant/turns/<id>/audio".
+void playRequestedReply() {
+  const String path = readCommandLine();
+  if (!backendReady()) {
+    Serial.println("Playback failed: waiting for Wi-Fi (and clock sync for HTTPS).");
+    return;
+  }
+  playReplyAudio(path);
+}
+
+// Streams the PCM between text markers so a PC script can save it as a WAV.
+void dumpPcmToSerial(const int16_t* pcm, size_t bytes) {
+  Serial.printf("PCM_BEGIN %u %lu %d\n", static_cast<unsigned>(bytes),
+                static_cast<unsigned long>(MIC_SAMPLE_RATE_HZ), micShift());
+  Serial.flush();
+  Serial.write(reinterpret_cast<const uint8_t*>(pcm), bytes);
+  Serial.flush();
+  Serial.println();
+  Serial.println("PCM_END");
+}
+
+void recordAndReport(RecordAction action) {
+  const bool upload = action == RecordAction::Upload;
   if (upload && !backendReady()) {
     Serial.println("Cannot upload yet: waiting for Wi-Fi (and clock sync for HTTPS).");
     return;
@@ -129,9 +191,27 @@ void recordAndReport(bool upload) {
 
   printAudioStats("Recorded:", computeAudioStats(pcm, sampleCount));
   if (upload) {
-    postAssistantTurn(pcm, sampleCount * sizeof(int16_t));
+    if (sendRecordingsToPc) {
+      dumpPcmToSerial(pcm, sampleCount * sizeof(int16_t));
+    }
+    sendTurnAndPlayReply(pcm, sampleCount);
+  } else if (action == RecordAction::DumpToSerial) {
+    dumpPcmToSerial(pcm, sampleCount * sizeof(int16_t));
   }
   free(pcm);
+}
+
+void handleUtterance(const int16_t* pcm, size_t sampleCount) {
+  printAudioStats("Heard:", computeAudioStats(pcm, sampleCount));
+  if (sendRecordingsToPc) {
+    dumpPcmToSerial(pcm, sampleCount * sizeof(int16_t));
+  }
+  if (!backendReady()) {
+    Serial.println("Not sent: waiting for Wi-Fi (and clock sync for HTTPS).");
+    return;
+  }
+  sendTurnAndPlayReply(pcm, sampleCount);
+  Serial.println("Listening...");
 }
 
 void changeGain(int shiftDelta) {
@@ -143,21 +223,63 @@ void handleSerialCommands() {
   while (Serial.available() > 0) {
     const char command = static_cast<char>(Serial.read());
     switch (command) {
+      case 'd':
+        sendRecordingsToPc = !sendRecordingsToPc;
+        Serial.printf("Sending recordings to the PC %s.\n", sendRecordingsToPc ? "on" : "off");
+        break;
+      case 't':
+        if (listenActive()) {
+          listenStop();
+        } else {
+          meterEnabled = false;
+          listenStart();
+        }
+        break;
       case 'm':
+        if (listenActive()) {
+          listenStop();
+        }
         meterEnabled = !meterEnabled;
         Serial.printf("Level meter %s.\n", meterEnabled ? "on" : "off");
         break;
       case 'r':
-        recordAndReport(false);
+        recordAndReport(RecordAction::StatsOnly);
         break;
       case 's':
-        recordAndReport(true);
+        recordAndReport(RecordAction::Upload);
+        break;
+      case 'w':
+        recordAndReport(RecordAction::DumpToSerial);
+        break;
+      case 'x':
+        micPrintRawFrames(64);
+        break;
+      case 'p':
+        micSwapClockPins();
+        break;
+      case 'l':
+        micToggleSlot();
         break;
       case '+':
         changeGain(-1);
         break;
       case '-':
         changeGain(+1);
+        break;
+      case 'b':
+        Serial.println(speakerBeep(1000, 500) ? "Beep done." : "Beep failed.");
+        break;
+      case 'P':
+        playRequestedReply();
+        break;
+      case 'c':
+        relayManualCommand(readCommandLine());
+        break;
+      case 'k':
+        relayContactTest();
+        break;
+      case 'V':
+        handleVoiceCommand(readCommandLine());
         break;
       case 'h':
       case '?':
@@ -170,11 +292,15 @@ void handleSerialCommands() {
 }
 
 void setup() {
+  relaysBegin();  // first, so the relays are released as early as possible
   Serial.begin(115200);
   delay(500);
   Serial.printf("\nRoom Assistant ESP32-S3 firmware %s\n", FIRMWARE_VERSION);
   Serial.printf("PSRAM: %s (%u bytes free)\n", psramFound() ? "found" : "NOT FOUND",
                 static_cast<unsigned>(ESP.getFreePsram()));
+
+  relaysPrintPins();
+  speakerBegin();
 
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
@@ -187,23 +313,37 @@ void setup() {
 void loop() {
   handleSerialCommands();
 
-  // The meter's 250 ms read paces the loop, so it skips the idle delay below.
+  // The meter and listening read audio continuously, which paces the loop, so
+  // both skip the idle delay below (it would drop audio).
+  const bool streamingAudio = meterEnabled || listenActive();
   if (meterEnabled && micReady()) {
     printAudioStats("Level:", micMeasure(METER_INTERVAL_MS));
+  }
+
+  if (listenActive()) {
+    const int16_t* pcm = nullptr;
+    size_t sampleCount = 0;
+    if (listenPoll(&pcm, &sampleCount)) {
+      handleUtterance(pcm, sampleCount);
+    }
+    // Network requests would stall the microphone mid-sentence.
+    if (listenCapturing()) {
+      return;
+    }
   }
 
   unsigned long now = millis();
   if (WiFi.status() != WL_CONNECTED) {
     clockReady = false;
     if (!wifiAttempted || now - lastWifiAttempt >= WIFI_RETRY_MS) {
-      wifiAttempted = true;
+   wifiAttempted = true;
       const bool connected = connectToWifi();
       lastWifiAttempt = millis();
       if (connected) {
         clockAttempted = false;
       }
     }
-    if (!meterEnabled) {
+    if (!streamingAudio) {
       delay(100);
     }
     return;
@@ -233,7 +373,7 @@ void loop() {
     sendHeartbeat();
   }
 
-  if (!meterEnabled) {
+  if (!streamingAudio) {
     delay(100);
   }
 }

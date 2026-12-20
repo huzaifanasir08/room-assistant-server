@@ -5,10 +5,6 @@
 
 namespace {
 
-// If RMS stays near zero while you speak, the board is reading the wrong slot:
-// switch this to I2S_STD_SLOT_RIGHT.
-constexpr int8_t MIC_SLOT = I2S_STD_SLOT_LEFT;
-
 constexpr int DEFAULT_MIC_SHIFT = 14;  // about +12 dB over a plain >> 16
 constexpr int MIN_MIC_SHIFT = 8;
 constexpr int MAX_MIC_SHIFT = 18;
@@ -19,6 +15,9 @@ constexpr float DC_BLOCK_POLE = 0.995f;
 
 I2SClass i2s;
 bool ready = false;
+int8_t sckPin = MIC_PIN_SCK;
+int8_t wsPin = MIC_PIN_WS;
+bool rightSlot = MIC_DEFAULT_RIGHT_SLOT;
 int shift = DEFAULT_MIC_SHIFT;
 int32_t rawFrames[READ_FRAMES];
 float dcPreviousInput = 0.0f;
@@ -81,11 +80,16 @@ void discard(uint32_t durationMs) {
 }  // namespace
 
 bool micBegin() {
-  i2s.setPins(MIC_PIN_SCK, MIC_PIN_WS, -1, MIC_PIN_SD);
-  if (!i2s.begin(I2S_MODE_STD, MIC_SAMPLE_RATE_HZ, I2S_DATA_BIT_WIDTH_32BIT,
-                 I2S_SLOT_MODE_MONO, MIC_SLOT)) {
-    Serial.printf("Microphone I2S init failed (error %d).\n", i2s.lastError());
+  if (ready) {
+    i2s.end();
     ready = false;
+  }
+
+  i2s.setPins(sckPin, wsPin, -1, MIC_PIN_SD);
+  const int8_t slot = rightSlot ? I2S_STD_SLOT_RIGHT : I2S_STD_SLOT_LEFT;
+  if (!i2s.begin(I2S_MODE_STD, MIC_SAMPLE_RATE_HZ, I2S_DATA_BIT_WIDTH_32BIT,
+                 I2S_SLOT_MODE_MONO, slot)) {
+    Serial.printf("Microphone I2S init failed (error %d).\n", i2s.lastError());
     return false;
   }
 
@@ -93,10 +97,22 @@ bool micBegin() {
   dcPreviousInput = 0.0f;
   dcPreviousOutput = 0.0f;
   discard(STARTUP_DISCARD_MS);
-  Serial.printf("Microphone ready: INMP441 SCK=%d WS=%d SD=%d, %lu Hz, shift=%d\n",
-                MIC_PIN_SCK, MIC_PIN_WS, MIC_PIN_SD,
+  Serial.printf("Microphone ready: INMP441 SCK=%d WS=%d SD=%d, %s slot, %lu Hz, shift=%d\n",
+                sckPin, wsPin, MIC_PIN_SD, rightSlot ? "right" : "left",
                 static_cast<unsigned long>(MIC_SAMPLE_RATE_HZ), shift);
   return true;
+}
+
+bool micSwapClockPins() {
+  const int8_t previousSck = sckPin;
+  sckPin = wsPin;
+  wsPin = previousSck;
+  return micBegin();
+}
+
+bool micToggleSlot() {
+  rightSlot = !rightSlot;
+  return micBegin();
 }
 
 bool micReady() {
@@ -124,6 +140,34 @@ size_t micRead(int16_t* out, size_t maxSamples) {
     out[i] = convertFrame(rawFrames[i]);
   }
   return framesRead;
+}
+
+void micPrintRawFrames(size_t count) {
+  if (!ready) {
+    Serial.println("Microphone is not initialized.");
+    return;
+  }
+  count = min(count, READ_FRAMES);
+  const size_t bytesRead = i2s.readBytes(reinterpret_cast<char*>(rawFrames),
+                                         count * sizeof(int32_t));
+  const size_t framesRead = bytesRead / sizeof(int32_t);
+  size_t nonZeroLowBytes = 0;
+  for (size_t i = 0; i < framesRead; ++i) {
+    if ((rawFrames[i] & 0xFF) != 0) {
+      ++nonZeroLowBytes;
+    }
+  }
+
+  Serial.printf("Raw I2S frames (%u read; the INMP441 low byte should be 00):\n",
+                static_cast<unsigned>(framesRead));
+  for (size_t i = 0; i < min(framesRead, static_cast<size_t>(16)); ++i) {
+    Serial.printf("  %08lX%s", static_cast<unsigned long>(rawFrames[i]),
+                  (i % 4 == 3) ? "\n" : "");
+  }
+  Serial.printf("Frames with a non-zero low byte: %u of %u%s\n",
+                static_cast<unsigned>(nonZeroLowBytes),
+                static_cast<unsigned>(framesRead),
+                nonZeroLowBytes ? "  <-- timing/wiring problem" : "  (OK)");
 }
 
 int16_t* micRecord(uint32_t seconds, size_t* sampleCount) {

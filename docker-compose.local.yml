@@ -3,7 +3,35 @@
 # where Nginx terminates HTTPS in front of the 127.0.0.1 binding.
 #
 #   docker compose -f docker-compose.yml -f docker-compose.local.yml up -d llm api
+#
+# It also trades the VPS limits for speed on a desktop PC: 4 CPU cores per
+# container instead of 1.5, 4 threads for Whisper and the LLM, and the faster
+# medium-quality Piper voice (run scripts/download_models.py once to fetch it).
 services:
   api:
+    cpus: "4"
+    environment:
+      ROOM_ASSISTANT_WHISPER_THREADS: "4"
+      ROOM_ASSISTANT_PIPER_MODEL_PATH: /app/models/en_US-lessac-medium.onnx
     ports: !override
       - "8088:8000"
+
+  llm:
+    cpus: "4"
+    command:
+      - --model
+      - /models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+      - --ctx-size
+      - "2048"
+      - --threads
+      - "4"
+      - --threads-batch
+      - "4"
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - "0"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"

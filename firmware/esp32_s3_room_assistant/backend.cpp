@@ -6,6 +6,7 @@
 #include <WiFiClientSecure.h>
 
 #include "secrets.h"
+#include "speaker.h"
 
 namespace {
 
@@ -48,6 +49,8 @@ constexpr int32_t TURN_CONNECT_TIMEOUT_MS = 10000;
 // HTTPClient::setTimeout takes a uint16_t, so 65 s is the longest wait for the
 // server to transcribe, generate and synthesize a reply.
 constexpr uint16_t TURN_RESPONSE_TIMEOUT_MS = 65000;
+constexpr uint16_t AUDIO_DOWNLOAD_TIMEOUT_MS = 20000;
+constexpr size_t MAX_REPLY_AUDIO_BYTES = 3 * 1024 * 1024;  // ~70 s at 22 kHz
 
 // Both clients live here so they outlive the HTTPClient that uses one of them.
 struct BackendRequest {
@@ -126,7 +129,8 @@ void printTurnFailure(int statusCode, const String& body) {
   }
 }
 
-void printTurnSuccess(const String& body) {
+// Prints the turn result and fills `result` (fields stay empty if missing).
+void printTurnSuccess(const String& body, TurnResult* result) {
   JsonDocument document;
   const DeserializationError error = deserializeJson(document, body);
   if (error) {
@@ -135,15 +139,104 @@ void printTurnSuccess(const String& body) {
     return;
   }
 
-  Serial.print("Recognized text: ");
-  Serial.println(document["recognized_text"].as<const char*>());
-  Serial.print("Assistant text:  ");
-  Serial.println(document["assistant_text"].as<const char*>());
-  Serial.print("Session ID:      ");
-  Serial.println(document["session_id"].as<const char*>());
-  Serial.printf("Reply audio:     %s (%d Hz, not played until Stage 6)\n",
-                document["audio"]["url"].as<const char*>(),
-                document["audio"]["sample_rate_hz"].as<int>());
+  Serial.println("----------------------------------------");
+  Serial.printf("You said:   \"%s\"\n", document["recognized_text"].as<const char*>());
+  Serial.printf("Assistant:  %s\n", document["assistant_text"].as<const char*>());
+  Serial.println("----------------------------------------");
+  result->recognizedText = document["recognized_text"] | "";
+  result->audioPath = document["audio"]["url"] | "";
+}
+
+struct WavInfo {
+  size_t dataOffset;
+  size_t dataBytes;
+  uint32_t sampleRateHz;
+};
+
+uint32_t readLe32(const uint8_t* p) {
+  return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
+}
+
+uint16_t readLe16(const uint8_t* p) {
+  return p[0] | (p[1] << 8);
+}
+
+// Accepts uncompressed mono 16-bit WAV, the format the server's Piper output uses.
+bool parseWav(const uint8_t* wav, size_t size, WavInfo* info) {
+  if (size < 12 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) {
+    Serial.println("Reply audio is not a WAV file.");
+    return false;
+  }
+
+  bool formatOk = false;
+  size_t offset = 12;
+  while (offset + 8 <= size) {
+    const uint8_t* chunk = wav + offset;
+    const size_t chunkSize = readLe32(chunk + 4);
+    const size_t body = offset + 8;
+    if (memcmp(chunk, "fmt ", 4) == 0 && body + 16 <= size) {
+      const uint16_t format = readLe16(wav + body);
+      const uint16_t channels = readLe16(wav + body + 2);
+      const uint16_t bits = readLe16(wav + body + 14);
+      info->sampleRateHz = readLe32(wav + body + 4);
+      formatOk = format == 1 && channels == 1 && bits == 16;
+      if (!formatOk) {
+        Serial.printf("Unsupported WAV format: format=%u channels=%u bits=%u\n", format, channels, bits);
+        return false;
+      }
+    } else if (memcmp(chunk, "data", 4) == 0) {
+      if (!formatOk) {
+        Serial.println("WAV data chunk before fmt chunk.");
+        return false;
+      }
+      info->dataOffset = body;
+      // Streaming writers sometimes leave the size unset; trust the file length.
+      info->dataBytes = min(chunkSize, size - body) & ~static_cast<size_t>(1);
+      return true;
+    }
+    offset = body + chunkSize + (chunkSize & 1);
+  }
+  Serial.println("WAV file has no audio data.");
+  return false;
+}
+
+// Reads the response body into a new PSRAM buffer; the caller frees it.
+uint8_t* downloadBody(HTTPClient& http, size_t* length) {
+  const int declared = http.getSize();
+  if (declared > static_cast<int>(MAX_REPLY_AUDIO_BYTES)) {
+    Serial.printf("Reply audio too large (%d bytes).\n", declared);
+    return nullptr;
+  }
+  const size_t capacity = declared > 0 ? declared : MAX_REPLY_AUDIO_BYTES;
+  uint8_t* buffer = static_cast<uint8_t*>(ps_malloc(capacity));
+  if (buffer == nullptr) {
+    Serial.println("Could not allocate the reply audio buffer in PSRAM.");
+    return nullptr;
+  }
+
+  NetworkClient* stream = http.getStreamPtr();
+  size_t received = 0;
+  unsigned long lastData = millis();
+  while (received < capacity && millis() - lastData < AUDIO_DOWNLOAD_TIMEOUT_MS) {
+    const size_t available = stream->available();
+    if (available > 0) {
+      received += stream->readBytes(buffer + received, min(available, capacity - received));
+      lastData = millis();
+    } else if (declared <= 0 && !http.connected()) {
+      break;  // length unknown: the server closed the connection at the end
+    } else {
+      delay(1);
+    }
+  }
+
+  if (declared > 0 && received != static_cast<size_t>(declared)) {
+    Serial.printf("Reply audio download incomplete (%u of %d bytes).\n",
+                  static_cast<unsigned>(received), declared);
+    free(buffer);
+    return nullptr;
+  }
+  *length = received;
+  return buffer;
 }
 
 }  // namespace
@@ -164,10 +257,10 @@ int postJson(const char* path, const String& payload) {
   http.addHeader("Content-Type", "application/json");
 
   const int statusCode = http.POST(payload);
-  Serial.printf("HTTP status code: %d\n", statusCode);
-  if (statusCode > 0) {
-    Serial.println("Server JSON response:");
-    Serial.println(http.getString());
+  if (statusCode == 200) {
+    Serial.printf("POST %s -> 200 OK\n", path);
+  } else if (statusCode > 0) {
+    Serial.printf("POST %s -> HTTP %d: %s\n", path, statusCode, http.getString().c_str());
   } else {
     Serial.printf("HTTP request failed: %s\n",
                   http.errorToString(statusCode).c_str());
@@ -177,7 +270,12 @@ int postJson(const char* path, const String& payload) {
   return statusCode;
 }
 
-int postAssistantTurn(const int16_t* pcm, size_t bytes) {
+int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result) {
+  TurnResult ignored;
+  if (result == nullptr) {
+    result = &ignored;
+  }
+  *result = TurnResult{};
   BackendRequest request;
   if (!beginRequest(request, "/api/v1/assistant/turn")) {
     return -1;
@@ -207,11 +305,59 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes) {
   const String body = http.getString();
   Serial.printf("Turn HTTP status %d after %lu ms\n", statusCode, elapsedMs);
   if (statusCode == HTTP_CODE_OK) {
-    printTurnSuccess(body);
+    printTurnSuccess(body, result);
   } else {
     printTurnFailure(statusCode, body);
   }
 
   http.end();
   return statusCode;
+}
+
+bool playReplyAudio(const String& path) {
+  if (!path.startsWith("/api/v1/assistant/turns/")) {
+    Serial.println("Playback failed: not an assistant audio path.");
+    return false;
+  }
+
+  BackendRequest request;
+  if (!beginRequest(request, path.c_str())) {
+    Serial.println("Playback failed: could not start the download.");
+    return false;
+  }
+  HTTPClient& http = request.http;
+  http.setTimeout(AUDIO_DOWNLOAD_TIMEOUT_MS);
+  addDeviceAuthHeaders(http);
+
+  Serial.println("Downloading reply audio...");
+  const unsigned long startedAt = millis();
+  const int statusCode = http.GET();
+  if (statusCode != HTTP_CODE_OK) {
+    Serial.printf("Playback failed: audio download HTTP %d%s\n", statusCode,
+                  statusCode == 404 ? " (expired, or requested with a different device ID)" : "");
+    http.end();
+    return false;
+  }
+
+  size_t length = 0;
+  uint8_t* wav = downloadBody(http, &length);
+  http.end();
+  if (wav == nullptr) {
+    Serial.println("Playback failed: download error.");
+    return false;
+  }
+
+  WavInfo info{};
+  bool ok = parseWav(wav, length, &info);
+  if (ok) {
+    const size_t samples = info.dataBytes / sizeof(int16_t);
+    Serial.printf("Playing reply: %.1f s at %lu Hz (downloaded %u bytes in %lu ms)\n",
+                  static_cast<float>(samples) / info.sampleRateHz,
+                  static_cast<unsigned long>(info.sampleRateHz), static_cast<unsigned>(length),
+                  millis() - startedAt);
+    ok = speakerPlay(reinterpret_cast<const int16_t*>(wav + info.dataOffset), samples, info.sampleRateHz);
+  }
+  free(wav);
+  Serial.println(ok ? "Playback done." : "Playback failed: could not play the audio.");
+  return ok;
 }

@@ -40,6 +40,21 @@ ASSETS = (
         "git-sha1",
         "c6e20ff4e4a0317317b3982056d0bef36dd8e6a8",
     ),
+    # Faster medium-quality voice, used by docker-compose.local.yml.
+    (
+        "en_US-lessac-medium.onnx",
+        f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_REVISION}/en/en_US/lessac/medium/en_US-lessac-medium.onnx",
+        63_201_294,
+        "sha256",
+        "5efe09e69902187827af646e1a6e9d269dee769f9877d17b16b1b46eeaaf019f",
+    ),
+    (
+        "en_US-lessac-medium.onnx.json",
+        f"https://huggingface.co/rhasspy/piper-voices/resolve/{PIPER_REVISION}/en/en_US/lessac/medium/en_US-lessac-medium.onnx.json",
+        4_885,
+        "git-sha1",
+        "c67cea2c9a7a6501d89f7b2cdff411bc49e54a28",
+    ),
 )
 
 

@@ -192,16 +192,47 @@ systemctl reload nginx
 
 The firmware in
 [firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
-(v0.2.0) keeps the heartbeat and test-message requests and adds INMP441 capture.
-Over the serial monitor, `m` toggles a level meter, `r` records 5 seconds and
-prints sample, duration, byte and RMS figures, and `s` records 5 seconds and
-sends it to `/api/v1/assistant/turn`, printing the recognized text and reply.
-It does not yet fetch or play the reply WAV. HTTPS certificate validation stays
+(v0.5.0) keeps the heartbeat and test-message requests and adds INMP441 capture.
+Over the serial monitor, `t` turns on hands-free listening (it waits for speech,
+records until a pause, sends the utterance to `/api/v1/assistant/turn` and
+prints what it heard and the reply), `m` toggles a level meter, `r` records 5
+seconds and prints sample, duration, byte and RMS figures, and `s` records 5
+seconds and sends it. `x`, `w`, `p` and `l` are microphone diagnostics; `w`
+pairs with [firmware/tools/capture_wav.py](firmware/tools/capture_wav.py) to
+save a recording as a WAV. To hear every utterance listening mode sends, run
+[firmware/tools/listen_monitor.py](firmware/tools/listen_monitor.py) instead of
+the Arduino Serial Monitor: it turns on `d` (stream each recording over USB),
+prints the device output, and saves each utterance as a WAV in a `recordings`
+folder next to this repository. Recordings stay on the PC; the server still
+never stores audio.
+After a successful turn it downloads the reply WAV
+(`GET /api/v1/assistant/turns/{turn_id}/audio`) and plays it on the MAX98357A
+speaker; `b` plays a test beep, and `P<audio path>` plays a given reply (used by
+the laptop client below). HTTPS certificate validation stays
 on; plain HTTP is allowed only when `secrets.h` defines `ALLOW_INSECURE_LAN_HTTP`.
 The turn request waits up to 65 seconds for the reply (the `HTTPClient` maximum).
 
-Firmware wiring (ESP32-S3 N16R8): INMP441 SCK→GPIO5, WS→GPIO4, SD→GPIO6,
-L/R→GND. MAX98357A (not driven yet) BCLK→GPIO15, LRC→GPIO16, DIN→GPIO7. Arduino
+Relay control (Stage 8) runs entirely on the ESP32. The language model never
+switches anything: after each turn the firmware compares the recognized text
+with a fixed set of phrases ("turn on the light", "lights off", "switch off the
+lamp", ...). If one matches, it switches the relay, beeps, and skips the spoken
+reply. Questions and negations ("is the light on", "don't turn on the light")
+never switch anything, and asking for a device that is not connected ("turn on
+the fan") is refused. Serial commands: `c light <on|off|toggle>`, `c status`,
+`c polarity <low|high>` (saved in flash; single-relay boards are either active
+low or active high), and `V<text>` to test a phrase without speaking it. `k`
+reports whether a wire on GPIO15 is connected to GND, which finds NO and NC on
+unlabeled relay terminals without a multimeter (at rest, COM is connected to
+NC). The relay is off at boot and after a reset.
+
+Firmware wiring (ESP32-S3 N16R8): INMP441 SCK→GPIO4, WS→GPIO5, SD→GPIO6,
+L/R→GND (left slot), VDD→3V3. MAX98357A BCLK→GPIO7, LRC→GPIO8, DIN→GPIO9,
+SD→GPIO10, VIN→5V; the firmware holds SD low (amplifier off) except while
+playing. 1-channel 5 V relay module (Songle SRD-05VDC-SL-C):
+IN→GPIO11, VCC→5V, GND→GND; the coil does not switch on 3V3. On the 220 V side,
+live goes through a fuse to COM and NO goes to the appliance; NC stays unused.
+In the default active-low mode the pin is driven open-drain, so the relay stays
+off while the ESP32 is booting or unpowered. Arduino
 IDE board settings: ESP32S3 Dev Module, Flash Size 16MB, PSRAM "OPI PSRAM", USB
 CDC On Boot "Enabled".
 
@@ -227,6 +258,30 @@ To test the firmware against a server on your own computer before deploying:
    the same local token.
 
 Never use `docker-compose.local.yml` on the VPS.
+
+### Laptop microphone client
+
+[tools/voice_client.py](tools/voice_client.py) talks to the same
+`/api/v1/assistant/turn` API as the ESP32, using the computer's microphone and
+speakers. It is useful for testing the server without the device hardware. It
+reads the device ID and token from `.env`, keeps the conversation session
+between turns, saves each utterance as a WAV in the `recordings` folder next to
+this repository, and plays the spoken reply.
+
+```sh
+python -m pip install numpy sounddevice
+python tools/voice_client.py                        # hands-free: just talk
+python tools/voice_client.py --push-to-talk         # Enter to start/stop
+python tools/voice_client.py --file utterance.wav   # send a WAV once
+python tools/voice_client.py --url https://assistant.huzaifanasir.dev   # VPS
+python tools/voice_client.py --esp                  # reply plays on the ESP32 speaker
+```
+
+With `--esp` (needs `pyserial` and firmware 0.5.0+), the client first sends the
+recognized text to the ESP32, which switches a relay if it is one of the fixed
+commands. Otherwise the client sends the reply's audio path to the ESP32 over USB; the ESP32 downloads the WAV from the server
+over Wi-Fi with its own credentials and plays it. The ESP32 and the client must
+use the same device ID, because reply audio is bound to the device that asked.
 
 The Compose project has its own network and named volumes. Do not use global
 Docker cleanup commands; `docker compose down` stops only this project and

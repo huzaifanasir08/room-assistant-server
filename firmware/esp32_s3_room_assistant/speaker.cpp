@@ -1,0 +1,103 @@
+#include "speaker.h"
+
+#include <ESP_I2S.h>
+#include <math.h>
+
+namespace {
+
+// Software volume (0-1). Keeps the 4 ohm speaker from drawing enough current
+// to sag the USB 5 V supply and reset the board.
+constexpr float VOLUME = 0.5f;
+constexpr size_t CHUNK_FRAMES = 256;
+constexpr uint32_t AMP_WAKE_MS = 10;
+constexpr uint32_t TAIL_SILENCE_MS = 60;  // flushes the DMA before shutdown
+constexpr uint32_t BEEP_RATE_HZ = 16000;
+
+I2SClass amp;
+int16_t stereo[CHUNK_FRAMES * 2];
+
+bool start(uint32_t sampleRateHz) {
+  amp.setPins(AMP_PIN_BCLK, AMP_PIN_LRC, AMP_PIN_DIN);
+  // Stereo with the same sample in both slots plays whichever channel the
+  // amplifier's SD/channel setting selects.
+  if (!amp.begin(I2S_MODE_STD, sampleRateHz, I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO)) {
+    Serial.printf("Speaker I2S init failed (error %d).\n", amp.lastError());
+    return false;
+  }
+  digitalWrite(AMP_PIN_SD, HIGH);
+  delay(AMP_WAKE_MS);
+  return true;
+}
+
+bool writeFrames(size_t frames) {
+  const size_t bytes = frames * 2 * sizeof(int16_t);
+  return amp.write(reinterpret_cast<const uint8_t*>(stereo), bytes) == bytes;
+}
+
+void stop(uint32_t sampleRateHz) {
+  memset(stereo, 0, sizeof(stereo));
+  size_t remaining = sampleRateHz * TAIL_SILENCE_MS / 1000;
+  while (remaining > 0) {
+    const size_t frames = min(remaining, CHUNK_FRAMES);
+    writeFrames(frames);
+    remaining -= frames;
+  }
+  digitalWrite(AMP_PIN_SD, LOW);
+  amp.end();
+}
+
+int16_t scaled(float sample) {
+  return static_cast<int16_t>(constrain(sample * VOLUME, -32768.0f, 32767.0f));
+}
+
+}  // namespace
+
+void speakerBegin() {
+  pinMode(AMP_PIN_SD, OUTPUT);
+  digitalWrite(AMP_PIN_SD, LOW);
+}
+
+bool speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz) {
+  if (!start(sampleRateHz)) {
+    return false;
+  }
+
+  bool ok = true;
+  for (size_t offset = 0; offset < count && ok; offset += CHUNK_FRAMES) {
+    const size_t frames = min(CHUNK_FRAMES, count - offset);
+    for (size_t i = 0; i < frames; ++i) {
+      const int16_t sample = scaled(samples[offset + i]);
+      stereo[2 * i] = sample;
+      stereo[2 * i + 1] = sample;
+    }
+    ok = writeFrames(frames);
+  }
+
+  stop(sampleRateHz);
+  if (!ok) {
+    Serial.println("Speaker write failed.");
+  }
+  return ok;
+}
+
+bool speakerBeep(uint32_t frequencyHz, uint32_t durationMs) {
+  if (!start(BEEP_RATE_HZ)) {
+    return false;
+  }
+
+  const size_t total = BEEP_RATE_HZ * durationMs / 1000;
+  const float step = 2.0f * PI * frequencyHz / BEEP_RATE_HZ;
+  bool ok = true;
+  for (size_t offset = 0; offset < total && ok; offset += CHUNK_FRAMES) {
+    const size_t frames = min(CHUNK_FRAMES, total - offset);
+    for (size_t i = 0; i < frames; ++i) {
+      const int16_t sample = scaled(16000.0f * sinf(step * (offset + i)));
+      stereo[2 * i] = sample;
+      stereo[2 * i + 1] = sample;
+    }
+    ok = writeFrames(frames);
+  }
+
+  stop(BEEP_RATE_HZ);
+  return ok;
+}
