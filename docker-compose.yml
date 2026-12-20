@@ -1,0 +1,91 @@
+name: room-assistant
+
+services:
+  api:
+    build:
+      context: .
+      target: runtime
+    container_name: room-assistant-api
+    depends_on:
+      llm:
+        condition: service_started
+    restart: unless-stopped
+    cpus: "1.5"
+    mem_limit: 1g
+    environment:
+      ROOM_ASSISTANT_SERVICE_NAME: ${ROOM_ASSISTANT_SERVICE_NAME:-room-assistant}
+      ROOM_ASSISTANT_VERSION: ${ROOM_ASSISTANT_VERSION:-1.0.0}
+      ROOM_ASSISTANT_LOG_LEVEL: ${ROOM_ASSISTANT_LOG_LEVEL:-INFO}
+      ROOM_ASSISTANT_DEVICE_ID: ${ROOM_ASSISTANT_DEVICE_ID:-room-esp32-01}
+      ROOM_ASSISTANT_DEVICE_TOKEN: ${ROOM_ASSISTANT_DEVICE_TOKEN:-}
+      ROOM_ASSISTANT_WHISPER_MODEL_PATH: /app/models/ggml-tiny.en-q5_1.bin
+      ROOM_ASSISTANT_WHISPER_THREADS: "2"
+      ROOM_ASSISTANT_WHISPER_TIMEOUT_SECONDS: "60"
+      ROOM_ASSISTANT_LLM_BASE_URL: http://llm:8080
+      ROOM_ASSISTANT_LLM_TIMEOUT_SECONDS: "30"
+      ROOM_ASSISTANT_PIPER_MODEL_PATH: /app/models/en_US-libritts-high.onnx
+      ROOM_ASSISTANT_PIPER_TIMEOUT_SECONDS: "60"
+    ports:
+      - "127.0.0.1:8088:8000"
+    volumes:
+      - app_data:/app/data
+      - model_data:/app/models
+    networks:
+      - room_assistant
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=32m
+    healthcheck:
+      test:
+        - CMD
+        - python
+        - -c
+        - "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=3)"
+      interval: 30s
+      timeout: 5s
+      retries: 3
+      start_period: 15s
+    security_opt:
+      - no-new-privileges:true
+
+  llm:
+    image: ghcr.io/ggml-org/llama.cpp:server@sha256:1643806f19c11bb7fbc84716d09ca3a7ee66b39b944e53d05e84e7e8d04340c6
+    container_name: room-assistant-llm
+    command:
+      - --model
+      - /models/qwen2.5-0.5b-instruct-q4_k_m.gguf
+      - --ctx-size
+      - "2048"
+      - --threads
+      - "2"
+      - --threads-batch
+      - "2"
+      - --parallel
+      - "1"
+      - --n-gpu-layers
+      - "0"
+      - --host
+      - 0.0.0.0
+      - --port
+      - "8080"
+    restart: unless-stopped
+    cpus: "1.5"
+    mem_limit: 1g
+    volumes:
+      - model_data:/models:ro
+    networks:
+      - room_assistant
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    security_opt:
+      - no-new-privileges:true
+
+networks:
+  room_assistant:
+    name: room-assistant-network
+    driver: bridge
+
+volumes:
+  app_data:
+    name: room-assistant-data
+  model_data:
+    name: room-assistant-models

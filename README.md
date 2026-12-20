@@ -1,0 +1,203 @@
+# Room Assistant Server
+
+The backend provides health, authenticated device heartbeat and test-message
+routes, raw audio upload, and an authenticated speech-to-speech assistant turn.
+The assistant runs local CPU-based speech recognition, conversation, and speech
+generation. It does not control devices or call external AI services.
+
+## Architecture and privacy
+
+- FastAPI listens on `127.0.0.1:8088` through the isolated `api` Compose service.
+- The dedicated HTTPS Nginx site proxies only the project's health, device,
+  audio, and assistant routes. The LLM has no published host port and is
+  reachable only on the project Docker network.
+- Device requests use the existing Bearer token and `X-Device-ID` validation.
+- Speech input and generated WAV files are held only in memory or the API
+  container's bounded `/tmp` tmpfs while processing. Nginx request buffering is
+  disabled on audio routes. Raw audio is not written to persistent storage or
+  logs.
+- Session text is held in memory for up to 30 minutes of inactivity. Generated
+  WAV responses are held in memory for up to five minutes. Restarting the API
+  clears both; no database or Redis is used.
+- Logs include stage durations and byte counts only, never tokens, audio,
+  transcripts, or assistant responses.
+
+## Models and resource use
+
+The selected CPU models were benchmarked in disposable, resource-limited
+containers on this VPS:
+
+| Component | Selected model | Measured result |
+| --- | --- | --- |
+| Speech recognition | `whisper.cpp` `tiny.en-q5_1` | 11-second sample in 3.8 seconds, about 129 MiB peak RSS with two CPUs |
+| Conversation | Qwen2.5 0.5B Instruct `Q4_K_M` | Simple 32-token prompt completed in 1.05 seconds; 125 MiB container memory after generation |
+| Speech generation | Piper `en_US-libritts-high` | Warm 2.2-second WAV synthesis in 3.2 seconds; about 274 MiB peak RSS with two CPUs |
+
+These are smoke benchmarks, not a representative accuracy or latency study.
+The API and LLM containers have CPU and memory limits and accept only one
+assistant turn at a time. Whisper is English-only in this v1 contract.
+
+The model downloader pins repository revisions and verifies file sizes and
+checksums. Model/runtime terms: whisper.cpp and its tiny English model are
+MIT-licensed; Qwen2.5 0.5B is Apache-2.0; the Piper runtime is GPL-3.0-or-later,
+and the selected LibriTTS voice is based on CC BY 4.0 data. Retain the required
+attribution and review the model/source licenses before redistribution.
+
+## Configuration and device token
+
+The host's ignored `.env` contains the device token and is mode `600`. Do not
+commit it, print it into logs, or send it in chat. `.env.example` contains no
+production token. For a fresh install:
+
+```sh
+cp .env.example .env
+chmod 600 .env
+```
+
+Generate a 256-bit URL-safe token with:
+
+```sh
+python3 -c 'import secrets; print(secrets.token_urlsafe(32))'
+```
+
+Set that value as `ROOM_ASSISTANT_DEVICE_TOKEN` and configure the matching
+`ROOM_ASSISTANT_DEVICE_ID` (default `room-esp32-01`). If either is unset, device
+routes return 503; an unknown device or missing/incorrect token returns 401.
+The verifier compares the ID and token in constant time. There is no public
+device-registration endpoint.
+
+To rotate/revoke the token, replace it in `.env` and recreate only this
+project's API service. Update the device's private credentials separately.
+
+## API
+
+### Existing routes
+
+- `GET /health`
+- `POST /api/v1/devices/heartbeat`
+- `POST /api/v1/devices/test-message`
+- `POST /api/v1/audio/chunk`
+
+The audio chunk route accepts non-empty, even-length raw 16 kHz mono signed
+16-bit little-endian PCM with `Content-Type: application/octet-stream`, up to
+64 KiB. It only validates and acknowledges a chunk; it does not assemble chunks
+or perform speech recognition.
+
+### Assistant turn
+
+`POST /api/v1/assistant/turn` takes one complete utterance, not a WAV file or
+an individual 64 KiB chunk. The body is raw 16 kHz mono signed 16-bit
+little-endian PCM, without a WAV header. Maximum duration is 30 seconds
+(960,000 bytes).
+
+Required headers:
+
+```text
+Authorization: Bearer <DEVICE_TOKEN>
+X-Device-ID: room-esp32-01
+Content-Type: application/octet-stream
+```
+
+Optional continuation header:
+
+```text
+X-Session-ID: <session UUID returned by an earlier turn>
+```
+
+Omit `X-Session-ID` to start a new session. The response's `session_id` is
+device-bound and can be sent on the next turn. Example:
+
+```sh
+curl --fail-with-body \
+  https://assistant.huzaifanasir.dev/api/v1/assistant/turn \
+  -H 'Authorization: Bearer <DEVICE_TOKEN>' \
+  -H 'X-Device-ID: room-esp32-01' \
+  -H 'Content-Type: application/octet-stream' \
+  --data-binary @utterance.pcm
+```
+
+Successful response:
+
+```json
+{
+  "processing_status": "completed",
+  "session_id": "a8f4b52c-12b3-4f20-a82f-1e9dbcc65b9b",
+  "turn_id": "bd0e5a89-6489-42a4-b39d-9f4bba3d36ad",
+  "recognized_text": "What time is it?",
+  "assistant_text": "I cannot access the current time.",
+  "audio": {
+    "url": "/api/v1/assistant/turns/bd0e5a89-6489-42a4-b39d-9f4bba3d36ad/audio",
+    "content_type": "audio/wav",
+    "sample_rate_hz": 22050,
+    "channels": 1,
+    "sample_format": "pcm_s16le"
+  }
+}
+```
+
+Fetch the generated WAV with authenticated
+`GET /api/v1/assistant/turns/{turn_id}/audio`, sending the same
+`Authorization` and `X-Device-ID` headers. The WAV is mono PCM signed 16-bit
+little-endian; its sample rate is reported in the turn response and the audio
+response headers. The relative audio URL uses the same HTTPS hostname.
+
+The API waits for recognition, response generation, and speech generation
+before returning `processing_status: "completed"`. It returns 400 for empty or
+odd-length PCM, 401 for invalid device credentials, 404 for an unknown/expired
+session or audio response, 413 for a body over 960,000 bytes, 415 for an
+unsupported content type, 422 when no usable speech is recognized, 503 when
+models are unavailable or the service is busy, and 504 on model timeouts.
+Spoken replies are limited to 64 generated tokens and 320 characters to keep
+responses concise and bound speech-synthesis time.
+
+## Deployment and tests
+
+Run the test suite before deploying:
+
+```sh
+docker build --target test -t room-assistant-test .
+docker run --rm room-assistant-test
+```
+
+Build the API image and install the pinned models into this project's persistent
+model volume:
+
+```sh
+docker compose build api
+docker compose run -T --rm --no-deps --entrypoint python api scripts/download_models.py
+```
+
+Start or update only this project's API and LLM services:
+
+```sh
+docker compose up -d --no-deps llm api
+docker compose ps api llm
+docker compose logs --tail 50 api llm
+curl --fail http://127.0.0.1:8088/health
+```
+
+The API uses the quantized Whisper binary built from the pinned whisper.cpp
+source revision. Model files live in the `room-assistant-models` Docker volume;
+the downloader is safe to rerun and verifies already-installed files.
+
+The dedicated proxy configuration is
+[deploy/nginx/assistant.huzaifanasir.dev.conf](deploy/nginx/assistant.huzaifanasir.dev.conf).
+It has route-specific body and timeout limits; HTTPS certificates and global
+Nginx configuration are unchanged. Validate before reloading Nginx:
+
+```sh
+nginx -t
+systemctl reload nginx
+```
+
+The existing firmware example in
+[firmware/esp32_s3_room_assistant/esp32_s3_room_assistant.ino](firmware/esp32_s3_room_assistant/esp32_s3_room_assistant.ino)
+still demonstrates heartbeat and test-message requests only. Assistant
+integration needs a client that sends a complete utterance, handles the
+response JSON/session ID, then fetches and plays the returned WAV. Its HTTPS
+certificate validation must remain enabled, and its request timeout must allow
+for local model processing.
+
+The Compose project has its own network and named volumes. Do not use global
+Docker cleanup commands; `docker compose down` stops only this project and
+preserves its named volumes.

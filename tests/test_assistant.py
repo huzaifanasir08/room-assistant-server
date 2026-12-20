@@ -1,0 +1,273 @@
+import asyncio
+import io
+import json
+import wave
+from collections.abc import Iterator
+from typing import Any
+from uuid import UUID
+
+import httpx
+import pytest
+
+from app.config import get_settings
+from app.main import app
+from app.services.assistant import (
+    AssistantModelUnavailableError,
+    AssistantNoSpeechError,
+    AssistantService,
+    AssistantTimeoutError,
+)
+from app.api.routes.assistant import get_assistant_service
+
+DEVICE_ID = "room-esp32-01"
+DEVICE_TOKEN = "test-token-with-sufficient-length-123456"
+AUDIO = b"\x01\x00\x02\x00"
+
+
+@pytest.fixture(autouse=True)
+def configured_device(monkeypatch: pytest.MonkeyPatch) -> Iterator[None]:
+    monkeypatch.setenv("ROOM_ASSISTANT_DEVICE_ID", DEVICE_ID)
+    monkeypatch.setenv("ROOM_ASSISTANT_DEVICE_TOKEN", DEVICE_TOKEN)
+    get_settings.cache_clear()
+    yield
+    app.dependency_overrides.pop(get_assistant_service, None)
+    get_settings.cache_clear()
+
+
+@pytest.fixture
+def mocked_assistant(monkeypatch: pytest.MonkeyPatch) -> AssistantService:
+    service = AssistantService(get_settings())
+
+    async def transcribe(_: bytes) -> str:
+        return "Hello, assistant."
+
+    async def generate_response(
+        _: list[dict[str, str]],
+        transcript: str,
+    ) -> str:
+        return f"Reply to: {transcript}"
+
+    async def synthesize(_: str) -> tuple[bytes, int]:
+        output = io.BytesIO()
+        with wave.open(output, "wb") as wav_file:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(22050)
+            wav_file.writeframes(b"\x00\x00" * 2205)
+        return output.getvalue(), 22050
+
+    monkeypatch.setattr(service, "_transcribe", transcribe)
+    monkeypatch.setattr(service, "_generate_response", generate_response)
+    monkeypatch.setattr(service, "_synthesize", synthesize)
+    monkeypatch.setitem(
+        app.dependency_overrides,
+        get_assistant_service,
+        lambda: service,
+    )
+    return service
+
+
+def post_turn(
+    body: bytes = AUDIO,
+    *,
+    token: str | None = DEVICE_TOKEN,
+    device_id: str | None = DEVICE_ID,
+    content_type: str = "application/octet-stream",
+    session_id: str | None = None,
+) -> httpx.Response:
+    async def send() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            headers: dict[str, str] = {"Content-Type": content_type}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            if device_id is not None:
+                headers["X-Device-ID"] = device_id
+            if session_id is not None:
+                headers["X-Session-ID"] = session_id
+            return await client.post(
+                "/api/v1/assistant/turn",
+                content=body,
+                headers=headers,
+            )
+
+    return asyncio.run(send())
+
+
+def get_audio(
+    turn_id: str,
+    *,
+    token: str | None = DEVICE_TOKEN,
+    device_id: str | None = DEVICE_ID,
+) -> httpx.Response:
+    async def send() -> httpx.Response:
+        transport = httpx.ASGITransport(app=app)
+        async with httpx.AsyncClient(
+            transport=transport,
+            base_url="http://testserver",
+        ) as client:
+            headers = {}
+            if token is not None:
+                headers["Authorization"] = f"Bearer {token}"
+            if device_id is not None:
+                headers["X-Device-ID"] = device_id
+            return await client.get(
+                f"/api/v1/assistant/turns/{turn_id}/audio",
+                headers=headers,
+            )
+
+    return asyncio.run(send())
+
+
+def test_assistant_turn_returns_text_and_audio_reference(
+    mocked_assistant: AssistantService,
+) -> None:
+    response = post_turn()
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["processing_status"] == "completed"
+    assert UUID(data["session_id"])
+    assert UUID(data["turn_id"])
+    assert data["recognized_text"] == "Hello, assistant."
+    assert data["assistant_text"] == "Reply to: Hello, assistant."
+    assert data["audio"] == {
+        "url": f"/api/v1/assistant/turns/{data['turn_id']}/audio",
+        "content_type": "audio/wav",
+        "sample_rate_hz": 22050,
+        "channels": 1,
+        "sample_format": "pcm_s16le",
+    }
+
+    audio_response = get_audio(data["turn_id"])
+    assert audio_response.status_code == 200
+    assert audio_response.headers["content-type"] == "audio/wav"
+    assert audio_response.headers["cache-control"] == "no-store"
+    assert audio_response.headers["x-audio-sample-rate"] == "22050"
+    assert audio_response.content.startswith(b"RIFF")
+
+
+def test_model_response_is_capped_for_voice_latency(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    service = AssistantService(get_settings())
+    request_payload: dict[str, Any] = {}
+
+    async def handle_request(request: httpx.Request) -> httpx.Response:
+        request_payload.update(json.loads(request.content))
+        return httpx.Response(
+            200,
+            json={"choices": [{"message": {"content": "A concise answer."}}]},
+        )
+
+    client_type = httpx.AsyncClient
+    transport = httpx.MockTransport(handle_request)
+    monkeypatch.setattr(
+        "app.services.assistant.httpx.AsyncClient",
+        lambda **kwargs: client_type(transport=transport, **kwargs),
+    )
+
+    answer = asyncio.run(
+        service._generate_response([], "A short question?")
+    )
+
+    assert answer == "A concise answer."
+    assert request_payload["max_tokens"] == 64
+
+
+def test_assistant_turn_continues_device_bound_session(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    generated: list[tuple[list[dict[str, str]], str]] = []
+
+    async def generate_response(
+        history: list[dict[str, str]],
+        transcript: str,
+    ) -> str:
+        generated.append((history, transcript))
+        return "A response."
+
+    monkeypatch.setattr(mocked_assistant, "_generate_response", generate_response)
+    first = post_turn()
+    session_id = first.json()["session_id"]
+
+    async def transcribe_second(_: bytes) -> str:
+        return "Continue please."
+
+    monkeypatch.setattr(mocked_assistant, "_transcribe", transcribe_second)
+    second = post_turn(session_id=session_id)
+
+    assert second.status_code == 200
+    assert second.json()["session_id"] == session_id
+    assert generated[1] == (
+        [
+            {"role": "user", "content": "Hello, assistant."},
+            {"role": "assistant", "content": "A response."},
+        ],
+        "Continue please.",
+    )
+
+
+@pytest.mark.parametrize(
+    ("body", "content_type", "expected_status"),
+    [
+        (b"", "application/octet-stream", 400),
+        (b"\x01", "application/octet-stream", 400),
+        (AUDIO, "application/json", 415),
+        (bytes(960_001), "application/octet-stream", 413),
+    ],
+)
+def test_invalid_audio_requests_are_rejected(
+    mocked_assistant: AssistantService,
+    body: bytes,
+    content_type: str,
+    expected_status: int,
+) -> None:
+    response = post_turn(body, content_type=content_type)
+
+    assert response.status_code == expected_status
+
+
+def test_invalid_authentication_is_rejected(
+    mocked_assistant: AssistantService,
+) -> None:
+    assert post_turn(token="invalid-token").status_code == 401
+    assert post_turn(device_id="unregistered-esp32").status_code == 401
+
+
+def test_missing_or_malformed_session_is_rejected(
+    mocked_assistant: AssistantService,
+) -> None:
+    unknown_session = post_turn(session_id=str(UUID(int=1)))
+    malformed_session = post_turn(session_id="not-a-uuid")
+
+    assert unknown_session.status_code == 404
+    assert malformed_session.status_code == 422
+
+
+@pytest.mark.parametrize(
+    ("failure", "expected_status"),
+    [
+        (AssistantModelUnavailableError, 503),
+        (AssistantTimeoutError, 504),
+        (AssistantNoSpeechError, 422),
+    ],
+)
+def test_model_failures_have_safe_http_responses(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+    failure: type[Exception],
+    expected_status: int,
+) -> None:
+    async def fail(_: bytes) -> str:
+        raise failure
+
+    monkeypatch.setattr(mocked_assistant, "_transcribe", fail)
+
+    response = post_turn()
+
+    assert response.status_code == expected_status

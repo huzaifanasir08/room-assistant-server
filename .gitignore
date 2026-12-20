@@ -1,0 +1,8 @@
+.env
+.venv/
+__pycache__/
+.pytest_cache/
+*.py[cod]
+data/
+models/
+firmware/esp32_s3_room_assistant/secrets.h
