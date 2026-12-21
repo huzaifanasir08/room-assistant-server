@@ -1,6 +1,8 @@
 import asyncio
 import io
 import json
+import sys
+import types
 import wave
 from collections.abc import Iterator
 from typing import Any
@@ -11,10 +13,13 @@ import pytest
 
 from app.config import get_settings
 from app.main import app
+from app.services import assistant as assistant_module
 from app.services.assistant import (
+    AssistantBusyError,
     AssistantModelUnavailableError,
     AssistantNoSpeechError,
     AssistantService,
+    AssistantSupersededError,
     AssistantTimeoutError,
 )
 from app.api.routes.assistant import get_assistant_service
@@ -255,6 +260,7 @@ def test_missing_or_malformed_session_is_rejected(
         (AssistantModelUnavailableError, 503),
         (AssistantTimeoutError, 504),
         (AssistantNoSpeechError, 422),
+        (AssistantSupersededError, 409),
     ],
 )
 def test_model_failures_have_safe_http_responses(
@@ -271,3 +277,102 @@ def test_model_failures_have_safe_http_responses(
     response = post_turn()
 
     assert response.status_code == expected_status
+
+
+def test_newer_turn_from_same_device_supersedes_running_turn(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    async def scenario() -> dict[str, Any]:
+        first_started = asyncio.Event()
+        calls = 0
+
+        async def transcribe(_: bytes) -> str:
+            nonlocal calls
+            calls += 1
+            if calls == 1:
+                first_started.set()
+                await asyncio.Event().wait()  # runs until cancelled
+            return "Second question."
+
+        monkeypatch.setattr(mocked_assistant, "_transcribe", transcribe)
+        first = asyncio.create_task(
+            mocked_assistant.process_turn(
+                device_id=DEVICE_ID, audio=AUDIO, requested_session_id=None
+            )
+        )
+        await first_started.wait()
+        second = await mocked_assistant.process_turn(
+            device_id=DEVICE_ID, audio=AUDIO, requested_session_id=None
+        )
+        with pytest.raises(AssistantSupersededError):
+            await first
+        return second
+
+    result = asyncio.run(scenario())
+
+    assert result["recognized_text"] == "Second question."
+
+
+def test_other_device_is_busy_while_a_turn_runs(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    async def scenario() -> None:
+        started = asyncio.Event()
+
+        async def transcribe(_: bytes) -> str:
+            started.set()
+            await asyncio.Event().wait()
+            return ""
+
+        monkeypatch.setattr(mocked_assistant, "_transcribe", transcribe)
+        first = asyncio.create_task(
+            mocked_assistant.process_turn(
+                device_id=DEVICE_ID, audio=AUDIO, requested_session_id=None
+            )
+        )
+        await started.wait()
+        with pytest.raises(AssistantBusyError):
+            await mocked_assistant.process_turn(
+                device_id="other-device", audio=AUDIO, requested_session_id=None
+            )
+        first.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+
+    asyncio.run(scenario())
+
+
+def test_speech_voice_is_loaded_once_and_reused(
+    tmp_path: Any,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    model = tmp_path / "voice.onnx"
+    model.write_bytes(b"model")
+    (tmp_path / "voice.onnx.json").write_text("{}")
+    loads: list[Any] = []
+
+    class FakeVoice:
+        @classmethod
+        def load(cls, model_path: Any, config_path: Any = None) -> "FakeVoice":
+            loads.append(model_path)
+            return cls()
+
+        def synthesize_wav(self, _: str, wav_file: wave.Wave_write) -> None:
+            wav_file.setnchannels(1)
+            wav_file.setsampwidth(2)
+            wav_file.setframerate(22050)
+            wav_file.writeframes(b"\x00\x00" * 100)
+
+    monkeypatch.setitem(sys.modules, "piper_tts", types.SimpleNamespace(PiperVoice=FakeVoice))
+    monkeypatch.setattr(assistant_module, "_voices", {})
+    settings = get_settings().model_copy(update={"piper_model_path": str(model)})
+    service = AssistantService(settings)
+
+    for _ in range(2):
+        wav_data, sample_rate_hz = asyncio.run(service._synthesize("Hello."))
+        assert sample_rate_hz == 22050
+        assert wav_data.startswith(b"RIFF")
+
+    assert len(loads) == 1

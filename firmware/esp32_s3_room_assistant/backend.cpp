@@ -314,7 +314,7 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result) {
   return statusCode;
 }
 
-bool playReplyAudio(const String& path) {
+bool playReplyAudio(const String& path, StopCheck shouldStop) {
   if (!path.startsWith("/api/v1/assistant/turns/")) {
     Serial.println("Playback failed: not an assistant audio path.");
     return false;
@@ -355,9 +355,17 @@ bool playReplyAudio(const String& path) {
                   static_cast<float>(samples) / info.sampleRateHz,
                   static_cast<unsigned long>(info.sampleRateHz), static_cast<unsigned>(length),
                   millis() - startedAt);
-    ok = speakerPlay(reinterpret_cast<const int16_t*>(wav + info.dataOffset), samples, info.sampleRateHz);
+    const PlayResult result = speakerPlay(reinterpret_cast<const int16_t*>(wav + info.dataOffset),
+                                          samples, info.sampleRateHz, shouldStop);
+    free(wav);
+    if (result == PlayResult::Stopped) {
+      Serial.println("Playback stopped.");
+      return true;
+    }
+    ok = result == PlayResult::Done;
+  } else {
+    free(wav);
   }
-  free(wav);
   Serial.println(ok ? "Playback done." : "Playback failed: could not play the audio.");
   return ok;
 }

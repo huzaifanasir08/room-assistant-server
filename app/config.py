@@ -17,7 +17,6 @@ class Settings(BaseSettings):
     whisper_timeout_seconds: int = 60
     llm_base_url: str = "http://llm:8080"
     llm_timeout_seconds: int = 30
-    piper_binary: str = "/usr/local/bin/piper"
     piper_model_path: str = "/app/models/en_US-libritts-high.onnx"
     piper_timeout_seconds: int = 60
 

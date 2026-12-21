@@ -146,7 +146,12 @@ before returning `processing_status: "completed"`. It returns 400 for empty or
 odd-length PCM, 401 for invalid device credentials, 404 for an unknown/expired
 session or audio response, 413 for a body over 960,000 bytes, 415 for an
 unsupported content type, 422 when no usable speech is recognized, 503 when
-models are unavailable or the service is busy, and 504 on model timeouts.
+models are unavailable or another device's turn is running, and 504 on model
+timeouts. Only one turn runs at a time: a new turn from the device whose turn
+is running cancels that turn (it answers 409, "superseded by a newer turn"),
+so the user can ask something else without waiting for the previous answer.
+The Piper voice stays loaded in memory (it is loaded at startup), so speech
+generation takes about 0.1-0.3 s for a short reply.
 Spoken replies are limited to 64 generated tokens and 320 characters to keep
 responses concise and bound speech-synthesis time.
 
@@ -207,8 +212,10 @@ folder next to this repository. Recordings stay on the PC; the server still
 never stores audio.
 After a successful turn it downloads the reply WAV
 (`GET /api/v1/assistant/turns/{turn_id}/audio`) and plays it on the MAX98357A
-speaker; `b` plays a test beep, and `P<audio path>` plays a given reply (used by
-the laptop client below). HTTPS certificate validation stays
+speaker; `b` plays a test beep, `P<audio path>` plays a given reply (used by
+the laptop client below), and `S` stops the reply that is playing. At boot the
+firmware prints why it last restarted (for example a brownout, which means the
+supply voltage dipped). HTTPS certificate validation stays
 on; plain HTTP is allowed only when `secrets.h` defines `ALLOW_INSECURE_LAN_HTTP`.
 The turn request waits up to 65 seconds for the reply (the `HTTPClient` maximum).
 
@@ -243,8 +250,12 @@ To test the firmware against a server on your own computer before deploying:
 1. Use a **local-only** device token in `.env`. The device talks to a local
    server over plain HTTP, so the token crosses the LAN unencrypted; never reuse
    the VPS token.
-2. Build, download the models, and start the stack with the local override,
-   which publishes port 8088 on all interfaces instead of `127.0.0.1`:
+2. Build, download the models, and start the stack with the local override.
+   It publishes port 8088 on all interfaces instead of `127.0.0.1`, gives each
+   container 4 CPU cores and 4 threads instead of the VPS's 1.5, and uses the
+   faster `en_US-lessac-medium` voice. On an 8-core PC a warm turn takes about
+   4 s (speech to text ~1.5-2 s, reply ~0.5 s, voice ~1.8 s), against 8-10 s
+   with the VPS settings.
 
    ```sh
    docker compose build api
@@ -268,9 +279,21 @@ reads the device ID and token from `.env`, keeps the conversation session
 between turns, saves each utterance as a WAV in the `recordings` folder next to
 this repository, and plays the spoken reply.
 
+It waits for a wake word, detected on the laptop by
+[openWakeWord](https://github.com/dscripka/openWakeWord) (the model downloads
+once, then it runs offline). After the wake word it answers every question
+until you say "go to sleep" ("goodbye", "stop listening" and "good night" also
+work), or after 60 s without speech. While it is thinking you can simply ask
+something else; while it is speaking, say the wake word to interrupt it. The
+wake word is "Hi Neura" once `tools/hi_neura.onnx` exists (see
+[tools/wakeword/TRAINING.md](tools/wakeword/TRAINING.md)), otherwise "Alexa".
+openWakeWord's ready-made models, including "Alexa", are licensed for
+non-commercial use only.
+
 ```sh
-python -m pip install numpy sounddevice
-python tools/voice_client.py                        # hands-free: just talk
+python -m pip install numpy sounddevice scipy openwakeword
+python tools/voice_client.py                        # say the wake word, then talk
+python tools/voice_client.py --always-listen        # no wake word: just talk
 python tools/voice_client.py --push-to-talk         # Enter to start/stop
 python tools/voice_client.py --file utterance.wav   # send a WAV once
 python tools/voice_client.py --url https://assistant.huzaifanasir.dev   # VPS

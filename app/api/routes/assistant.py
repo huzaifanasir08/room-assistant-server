@@ -19,6 +19,7 @@ from app.core.security import verify_device_credentials
 from app.schemas.assistant import AssistantTurnResponse
 from app.services.assistant import (
     AssistantBusyError,
+    AssistantSupersededError,
     AssistantModelUnavailableError,
     AssistantNoSpeechError,
     AssistantService,
@@ -80,6 +81,11 @@ async def assistant_turn(
             status_code=status.HTTP_503_SERVICE_UNAVAILABLE,
             detail="Assistant is busy; retry shortly",
             headers={"Retry-After": "5"},
+        ) from error
+    except AssistantSupersededError as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Superseded by a newer turn from this device",
         ) from error
     except AssistantSessionNotFoundError as error:
         raise HTTPException(

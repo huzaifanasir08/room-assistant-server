@@ -4,6 +4,7 @@ import json
 import logging
 import shutil
 import tempfile
+import threading
 import time
 import wave
 from collections import OrderedDict
@@ -40,6 +41,10 @@ class AssistantBusyError(Exception):
     pass
 
 
+class AssistantSupersededError(Exception):
+    """A newer turn from the same device replaced this one."""
+
+
 class AssistantModelUnavailableError(Exception):
     pass
 
@@ -54,6 +59,47 @@ class AssistantSessionNotFoundError(Exception):
 
 class AssistantNoSpeechError(Exception):
     pass
+
+
+# Piper voices stay loaded between turns; loading one takes longer than
+# synthesizing a short reply. The lock also serializes synthesis, because a
+# cancelled turn's synthesis thread may still be finishing.
+_voices: dict[str, Any] = {}
+_voice_lock = threading.Lock()
+
+
+def _load_voice(model_path: Path, config_path: Path) -> Any:
+    voice = _voices.get(str(model_path))
+    if voice is None:
+        from piper_tts import PiperVoice
+
+        voice = PiperVoice.load(model_path, config_path=config_path)
+        _voices[str(model_path)] = voice
+    return voice
+
+
+def _synthesize_wav(model_path: Path, config_path: Path, text: str) -> bytes:
+    with _voice_lock:
+        voice = _load_voice(model_path, config_path)
+        output = io.BytesIO()
+        with wave.open(output, "wb") as wav_file:
+            voice.synthesize_wav(text, wav_file)
+        return output.getvalue()
+
+
+def preload_voice(settings: Settings) -> None:
+    """Loads the configured Piper voice so the first turn is not slowed down."""
+    model_path = Path(settings.piper_model_path)
+    config_path = Path(f"{model_path}.json")
+    if not model_path.is_file() or not config_path.is_file():
+        logger.warning("speech voice not preloaded: model files are missing")
+        return
+    started_at = time.monotonic()
+    with _voice_lock:
+        _load_voice(model_path, config_path)
+    logger.info(
+        "speech voice loaded in %d ms", int((time.monotonic() - started_at) * 1000)
+    )
 
 
 @dataclass
@@ -81,6 +127,9 @@ class AssistantService:
     def __init__(self, settings: Settings) -> None:
         self.settings = settings
         self._processing_lock = asyncio.Lock()
+        self._current_turn: asyncio.Task[dict[str, Any]] | None = None
+        self._current_device: str | None = None
+        self._turn_generation = 0
         self._sessions: OrderedDict[str, _Session] = OrderedDict()
         self._audio: OrderedDict[str, _CachedAudio] = OrderedDict()
         self._audio_bytes = 0
@@ -92,67 +141,105 @@ class AssistantService:
         audio: bytes,
         requested_session_id: UUID | None,
     ) -> dict[str, Any]:
-        if self._processing_lock.locked():
+        # One turn at a time. A new turn from the device that owns the running
+        # turn replaces it (the user asked something else); any other device
+        # is told to retry.
+        if self._processing_lock.locked() and device_id != self._current_device:
             raise AssistantBusyError
+        self._turn_generation += 1
+        generation = self._turn_generation
+        if self._current_turn is not None and not self._current_turn.done():
+            logger.info("assistant turn superseded by a newer turn")
+            self._current_turn.cancel()
 
         async with self._processing_lock:
-            session_id, history = self._get_history(device_id, requested_session_id)
-            started_at = time.monotonic()
-            transcript = await self._transcribe(audio)
-            transcription_ms = int((time.monotonic() - started_at) * 1000)
-            if not transcript:
-                raise AssistantNoSpeechError
-            if len(transcript) > MAX_TRANSCRIPT_CHARACTERS:
-                raise AssistantNoSpeechError
-
-            started_at = time.monotonic()
-            assistant_text = await self._generate_response(history, transcript)
-            generation_ms = int((time.monotonic() - started_at) * 1000)
-            if not assistant_text:
-                raise AssistantModelUnavailableError
-            assistant_text = assistant_text[:MAX_ASSISTANT_CHARACTERS]
-
-            started_at = time.monotonic()
-            wav_data, sample_rate_hz = await self._synthesize(assistant_text)
-            synthesis_ms = int((time.monotonic() - started_at) * 1000)
-            turn_id = uuid4()
-
-            self._save_session(
-                session_id=session_id,
-                device_id=device_id,
-                history=history,
-                transcript=transcript,
-                assistant_text=assistant_text,
+            if generation != self._turn_generation:
+                raise AssistantSupersededError
+            turn = asyncio.create_task(
+                self._run_turn(
+                    device_id=device_id,
+                    audio=audio,
+                    requested_session_id=requested_session_id,
+                )
             )
-            self._save_audio(
-                turn_id=turn_id,
-                device_id=device_id,
-                audio=wav_data,
-                sample_rate_hz=sample_rate_hz,
-            )
-            logger.info(
-                "assistant turn complete input_bytes=%d transcription_ms=%d "
-                "generation_ms=%d synthesis_ms=%d",
-                len(audio),
-                transcription_ms,
-                generation_ms,
-                synthesis_ms,
-            )
+            self._current_turn = turn
+            self._current_device = device_id
+            try:
+                return await turn
+            except asyncio.CancelledError:
+                current = asyncio.current_task()
+                if turn.cancelled() and (current is None or not current.cancelling()):
+                    raise AssistantSupersededError from None
+                turn.cancel()
+                raise
+            finally:
+                self._current_turn = None
+                self._current_device = None
 
-            return {
-                "processing_status": "completed",
-                "session_id": session_id,
-                "turn_id": turn_id,
-                "recognized_text": transcript,
-                "assistant_text": assistant_text,
-                "audio": {
-                    "url": f"/api/v1/assistant/turns/{turn_id}/audio",
-                    "content_type": "audio/wav",
-                    "sample_rate_hz": sample_rate_hz,
-                    "channels": 1,
-                    "sample_format": "pcm_s16le",
-                },
-            }
+    async def _run_turn(
+        self,
+        *,
+        device_id: str,
+        audio: bytes,
+        requested_session_id: UUID | None,
+    ) -> dict[str, Any]:
+        session_id, history = self._get_history(device_id, requested_session_id)
+        started_at = time.monotonic()
+        transcript = await self._transcribe(audio)
+        transcription_ms = int((time.monotonic() - started_at) * 1000)
+        if not transcript:
+            raise AssistantNoSpeechError
+        if len(transcript) > MAX_TRANSCRIPT_CHARACTERS:
+            raise AssistantNoSpeechError
+
+        started_at = time.monotonic()
+        assistant_text = await self._generate_response(history, transcript)
+        generation_ms = int((time.monotonic() - started_at) * 1000)
+        if not assistant_text:
+            raise AssistantModelUnavailableError
+        assistant_text = assistant_text[:MAX_ASSISTANT_CHARACTERS]
+
+        started_at = time.monotonic()
+        wav_data, sample_rate_hz = await self._synthesize(assistant_text)
+        synthesis_ms = int((time.monotonic() - started_at) * 1000)
+        turn_id = uuid4()
+
+        self._save_session(
+            session_id=session_id,
+            device_id=device_id,
+            history=history,
+            transcript=transcript,
+            assistant_text=assistant_text,
+        )
+        self._save_audio(
+            turn_id=turn_id,
+            device_id=device_id,
+            audio=wav_data,
+            sample_rate_hz=sample_rate_hz,
+        )
+        logger.info(
+            "assistant turn complete input_bytes=%d transcription_ms=%d "
+            "generation_ms=%d synthesis_ms=%d",
+            len(audio),
+            transcription_ms,
+            generation_ms,
+            synthesis_ms,
+        )
+
+        return {
+            "processing_status": "completed",
+            "session_id": session_id,
+            "turn_id": turn_id,
+            "recognized_text": transcript,
+            "assistant_text": assistant_text,
+            "audio": {
+                "url": f"/api/v1/assistant/turns/{turn_id}/audio",
+                "content_type": "audio/wav",
+                "sample_rate_hz": sample_rate_hz,
+                "channels": 1,
+                "sample_format": "pcm_s16le",
+            },
+        }
 
     def get_audio(self, *, turn_id: UUID, device_id: str) -> CachedAudio | None:
         self._prune_expired()
@@ -274,74 +361,34 @@ class AssistantService:
     async def _synthesize(self, text: str) -> tuple[bytes, int]:
         model_path = Path(self.settings.piper_model_path)
         config_path = Path(f"{model_path}.json")
-        if (
-            not model_path.is_file()
-            or not config_path.is_file()
-            or shutil.which(self.settings.piper_binary) is None
-        ):
+        if not model_path.is_file() or not config_path.is_file():
             raise AssistantModelUnavailableError
 
-        with tempfile.NamedTemporaryFile(suffix=".wav", delete=False) as temporary:
-            audio_path = Path(temporary.name)
-
         try:
-            try:
-                process = await asyncio.create_subprocess_exec(
-                    self.settings.piper_binary,
-                    "--model",
-                    str(model_path),
-                    "--config",
-                    str(config_path),
-                    "--output_file",
-                    str(audio_path),
-                    stdin=asyncio.subprocess.PIPE,
-                    stdout=asyncio.subprocess.DEVNULL,
-                    stderr=asyncio.subprocess.PIPE,
-                )
-            except FileNotFoundError as error:
-                raise AssistantModelUnavailableError from error
-
-            communication = asyncio.create_task(
-                process.communicate(text.encode("utf-8"))
+            wav_data = await asyncio.wait_for(
+                asyncio.to_thread(_synthesize_wav, model_path, config_path, text),
+                timeout=self.settings.piper_timeout_seconds,
             )
-            try:
-                await asyncio.wait_for(
-                    asyncio.shield(communication),
-                    timeout=self.settings.piper_timeout_seconds,
-                )
-            except TimeoutError as error:
-                process.kill()
-                await communication
-                raise AssistantTimeoutError from error
-            except asyncio.CancelledError:
-                process.kill()
-                await communication
-                raise
+        except TimeoutError as error:
+            raise AssistantTimeoutError from error
+        except Exception as error:
+            logger.warning("speech synthesis failed error=%s", type(error).__name__)
+            raise AssistantModelUnavailableError from error
 
-            if process.returncode != 0 or not audio_path.is_file():
-                logger.warning(
-                    "speech synthesis process failed returncode=%s",
-                    process.returncode,
-                )
-                raise AssistantModelUnavailableError
-
-            wav_data = audio_path.read_bytes()
-            if len(wav_data) > MAX_AUDIO_CACHE_BYTES:
-                raise AssistantModelUnavailableError
-            try:
-                with wave.open(io.BytesIO(wav_data), "rb") as wav_file:
-                    if (
-                        wav_file.getnchannels() != 1
-                        or wav_file.getsampwidth() != 2
-                        or wav_file.getcomptype() != "NONE"
-                    ):
-                        raise AssistantModelUnavailableError
-                    sample_rate_hz = wav_file.getframerate()
-            except (wave.Error, EOFError) as error:
-                raise AssistantModelUnavailableError from error
-            return wav_data, sample_rate_hz
-        finally:
-            audio_path.unlink(missing_ok=True)
+        if len(wav_data) > MAX_AUDIO_CACHE_BYTES:
+            raise AssistantModelUnavailableError
+        try:
+            with wave.open(io.BytesIO(wav_data), "rb") as wav_file:
+                if (
+                    wav_file.getnchannels() != 1
+                    or wav_file.getsampwidth() != 2
+                    or wav_file.getcomptype() != "NONE"
+                ):
+                    raise AssistantModelUnavailableError
+                sample_rate_hz = wav_file.getframerate()
+        except (wave.Error, EOFError) as error:
+            raise AssistantModelUnavailableError from error
+        return wav_data, sample_rate_hz
 
     def _get_history(
         self,

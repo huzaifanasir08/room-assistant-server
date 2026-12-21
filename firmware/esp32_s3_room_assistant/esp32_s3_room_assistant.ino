@@ -1,6 +1,7 @@
 #include <Arduino.h>
 #include <ArduinoJson.h>
 #include <WiFi.h>
+#include <esp_system.h>
 #include <time.h>
 
 #include "backend.h"
@@ -14,7 +15,7 @@
 // Arduino IDE board settings: ESP32S3 Dev Module, Flash Size 16MB,
 // PSRAM "OPI PSRAM", USB CDC On Boot "Enabled".
 
-constexpr const char* FIRMWARE_VERSION = "0.6.0";
+constexpr const char* FIRMWARE_VERSION = "0.7.0";
 
 constexpr unsigned long WIFI_RETRY_MS = 10000;
 constexpr unsigned long CLOCK_RETRY_MS = 60000;
@@ -124,6 +125,7 @@ void printHelp() {
   Serial.println("  k  contact test: is the wire on GPIO15 connected to GND? (find NO/NC)");
   Serial.println("  V<text>  treat text as recognized speech (e.g. Vturn on the light)");
   Serial.println("  P<path>  play a reply WAV from the server (sent by tools/voice_client.py --esp)");
+  Serial.println("  S  stop the reply that is playing");
   Serial.println("  m  toggle level meter (RMS/peak every 250 ms)");
   Serial.println("  r  record 5 s and print stats (no upload)");
   Serial.println("  s  record 5 s, print stats, send to /api/v1/assistant/turn");
@@ -143,7 +145,7 @@ void sendTurnAndPlayReply(const int16_t* pcm, size_t sampleCount) {
   }
   if (handleVoiceCommand(result.recognizedText) == VoiceCommandResult::None &&
       result.audioPath.length() > 0) {
-    playReplyAudio(result.audioPath);
+    playReplyAudio(result.audioPath, stopRequested);
   }
 }
 
@@ -153,6 +155,16 @@ String readCommandLine() {
   return line;
 }
 
+// An "S" waiting on the serial port stops the reply that is playing, so the
+// PC can interrupt the assistant when the user asks something new.
+bool stopRequested() {
+  if (Serial.available() > 0 && Serial.peek() == 'S') {
+    Serial.read();
+    return true;
+  }
+  return false;
+}
+
 // Plays a reply chosen by the PC (laptop-mic mode): "P/api/v1/assistant/turns/<id>/audio".
 void playRequestedReply() {
   const String path = readCommandLine();
@@ -160,7 +172,7 @@ void playRequestedReply() {
     Serial.println("Playback failed: waiting for Wi-Fi (and clock sync for HTTPS).");
     return;
   }
-  playReplyAudio(path);
+  playReplyAudio(path, stopRequested);
 }
 
 // Streams the PCM between text markers so a PC script can save it as a WAV.
@@ -272,6 +284,9 @@ void handleSerialCommands() {
       case 'P':
         playRequestedReply();
         break;
+      case 'S':
+        Serial.println("Nothing playing.");
+        break;
       case 'c':
         relayManualCommand(readCommandLine());
         break;
@@ -291,11 +306,28 @@ void handleSerialCommands() {
   }
 }
 
+const char* resetReasonText(esp_reset_reason_t reason) {
+  switch (reason) {
+    case ESP_RST_POWERON: return "power on";
+    case ESP_RST_EXT: return "reset pin";
+    case ESP_RST_SW: return "software restart";
+    case ESP_RST_PANIC: return "CRASH (panic)";
+    case ESP_RST_INT_WDT: return "CRASH (interrupt watchdog)";
+    case ESP_RST_TASK_WDT: return "CRASH (task watchdog)";
+    case ESP_RST_WDT: return "CRASH (watchdog)";
+    case ESP_RST_DEEPSLEEP: return "wake from deep sleep";
+    case ESP_RST_BROWNOUT: return "POWER DIP (brownout: supply voltage dropped too low)";
+    case ESP_RST_USB: return "USB (reset by the PC)";
+    default: return "unknown";
+  }
+}
+
 void setup() {
   relaysBegin();  // first, so the relays are released as early as possible
   Serial.begin(115200);
   delay(500);
   Serial.printf("\nRoom Assistant ESP32-S3 firmware %s\n", FIRMWARE_VERSION);
+  Serial.printf("Last restart: %s\n", resetReasonText(esp_reset_reason()));
   Serial.printf("PSRAM: %s (%u bytes free)\n", psramFound() ? "found" : "NOT FOUND",
                 static_cast<unsigned>(ESP.getFreePsram()));
 

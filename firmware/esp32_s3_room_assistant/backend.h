@@ -2,6 +2,8 @@
 
 #include <Arduino.h>
 
+#include "speaker.h"
+
 // True when BACKEND_BASE_URL uses https:// (certificate validation is then
 // required, so the clock must be synchronized first).
 bool backendUsesTls();
@@ -23,4 +25,6 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result = nul
 
 // Downloads a reply WAV (/api/v1/assistant/turns/<id>/audio) and plays it on
 // the speaker. Prints "Playback done." or "Playback failed: ...".
-bool playReplyAudio(const String& path);
+// Downloads and plays a reply WAV. Prints "Playback done.", "Playback
+// stopped." or "Playback failed: ...". `shouldStop` can end playback early.
+bool playReplyAudio(const String& path, StopCheck shouldStop = nullptr);

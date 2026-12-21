@@ -4,7 +4,8 @@ It uses the same API as the ESP32: each utterance is sent as 16 kHz mono
 16-bit PCM to POST /api/v1/assistant/turn. The client prints what was heard and
 the reply, then plays the spoken reply through the laptop speakers.
 
-    python tools/voice_client.py                    # hands-free: just talk
+    python tools/voice_client.py                    # say "Alexa", then talk
+    python tools/voice_client.py --always-listen    # no wake word: just talk
     python tools/voice_client.py --push-to-talk     # Enter to start/stop
     python tools/voice_client.py --file some.wav    # send a WAV file once
     python tools/voice_client.py --esp              # play replies on the ESP32 speaker
@@ -17,7 +18,16 @@ With --esp, the reply is played by the ESP32 (firmware 0.4.0+) instead: the
 client tells it over USB which reply to fetch, and the ESP32 downloads the WAV
 from the server over Wi-Fi and plays it on the MAX98357A speaker. Close the
 Arduino Serial Monitor first; only one program can hold the port.
-Requires: numpy, sounddevice (pip install numpy sounddevice); pyserial for --esp.
+
+Wake word: the client sleeps until it hears the wake word (openWakeWord, run
+locally). It then answers every question until you say "go to sleep" (or
+"goodbye", "stop listening", "good night"), or after 60 s without speech.
+While it is thinking you can just ask something else; while it is speaking,
+say the wake word to interrupt it. The wake word is "Hi Neura" once
+tools/hi_neura.onnx exists (see tools/wakeword/TRAINING.md), else "Alexa".
+
+Requires: numpy, sounddevice, scipy, openwakeword
+(pip install numpy sounddevice scipy openwakeword); pyserial for --esp.
 """
 
 import argparse
@@ -25,6 +35,7 @@ import io
 import json
 import os
 import queue
+import re
 import sys
 import threading
 import time
@@ -128,14 +139,44 @@ def load_wav_as_pcm16(path: Path) -> bytes:
     return to_pcm16(resample_to_16k(samples, rate))
 
 
-def play_wav(data: bytes) -> None:
+def play_wav(data: bytes, should_stop=None) -> None:
+    """Plays a WAV on the laptop speakers; stops early once should_stop() is true."""
     import sounddevice as sd
 
     with wave.open(io.BytesIO(data), "rb") as wav_file:
         rate = wav_file.getframerate()
         samples = np.frombuffer(wav_file.readframes(wav_file.getnframes()), "<i2")
     sd.play(samples.astype(np.float32) / 32768, rate)
-    sd.wait()
+    if should_stop is None:
+        sd.wait()
+        return
+    stream = sd.get_stream()
+    while stream.active:
+        if should_stop():
+            stop_laptop_playback()
+            return
+        time.sleep(0.03)
+
+
+def stop_laptop_playback() -> None:
+    """Cuts playback off at once. (sd.stop() first plays out the buffered
+    audio, which took about a second on Windows.)"""
+    import sounddevice as sd
+
+    try:
+        sd.get_stream().abort()
+    except RuntimeError:
+        pass  # nothing has been played yet
+
+
+def beep(frequency: float = 880, seconds: float = 0.12) -> None:
+    """Short confirmation tone on the laptop speakers (does not block)."""
+    import sounddevice as sd
+
+    rate = 22050
+    t = np.arange(int(rate * seconds)) / rate
+    fade = np.minimum(1, np.minimum(t, seconds - t) * 100)
+    sd.play((0.3 * np.sin(2 * np.pi * frequency * t) * fade).astype(np.float32), rate)
 
 
 class Microphone:
@@ -183,40 +224,6 @@ def calibrate(mic: Microphone) -> float:
     return 10 ** (threshold_db / 20)
 
 
-def listen_for_utterance(mic: Microphone, threshold: float) -> np.ndarray | None:
-    """Waits for speech, records until a pause, returns float samples at mic rate."""
-    start_blocks = max(1, round(START_SECONDS / BLOCK_SECONDS))
-    preroll_blocks = round(PREROLL_SECONDS / BLOCK_SECONDS)
-    end_blocks = round(END_SILENCE_SECONDS / BLOCK_SECONDS)
-    min_voiced = round(MIN_SPEECH_SECONDS / BLOCK_SECONDS)
-    max_blocks = round(MAX_UTTERANCE_SECONDS / BLOCK_SECONDS)
-
-    preroll: list[np.ndarray] = []
-    loud_run = 0
-    while True:
-        block = mic.next_block()
-        preroll = (preroll + [block])[-preroll_blocks:]
-        loud_run = loud_run + 1 if np.sqrt(np.mean(block ** 2)) >= threshold else 0
-        if loud_run >= start_blocks:
-            break
-
-    print("Heard speech, recording...")
-    captured = list(preroll)
-    voiced, silent = loud_run, 0
-    while silent < end_blocks and len(captured) < max_blocks:
-        block = mic.next_block()
-        captured.append(block)
-        if np.sqrt(np.mean(block ** 2)) >= threshold:
-            voiced, silent = voiced + 1, 0
-        else:
-            silent += 1
-
-    if voiced < min_voiced:
-        print("Too short, ignored.")
-        return None
-    return np.concatenate(captured)
-
-
 def record_push_to_talk(mic: Microphone) -> np.ndarray:
     input("Press Enter and speak...")
     mic.drain()
@@ -258,6 +265,8 @@ class AssistantClient:
         if status == 404 and self.session_id:
             self.session_id = None  # session expired: start a new conversation
             return self.turn(pcm)
+        if status == 409:
+            return None  # replaced by a newer question; nothing to report
         if status != 200:
             detail = body.decode("utf-8", errors="replace")[:300]
             print(f"HTTP {status}: {ERROR_HINTS.get(status, 'unexpected error')}. {detail}")
@@ -284,6 +293,8 @@ class EspSpeaker:
         self.port = open_port(name)
         self.port.timeout = 0.2
         self.lines: queue.Queue = queue.Queue()
+        # One command/response exchange at a time; stop() bypasses it on purpose.
+        self.exchange = threading.Lock()
         print(f"ESP32 speaker on {name}.")
         threading.Thread(target=self._read_lines, daemon=True).start()
 
@@ -308,6 +319,10 @@ class EspSpeaker:
         """Lets the ESP32 check the recognized text against its fixed relay
         phrases. Returns "executed", "ambiguous", "none", or None if the ESP32
         did not answer (firmware older than 0.5.0)."""
+        with self.exchange:
+            return self._voice_command(text, timeout_s)
+
+    def _voice_command(self, text: str, timeout_s: float) -> str | None:
         clean = " ".join(text.split())[:200]
         self._send(f"V{clean}")
         deadline = time.monotonic() + timeout_s
@@ -326,6 +341,14 @@ class EspSpeaker:
         return None
 
     def play(self, audio_path: str, timeout_s: float = 120) -> bool:
+        with self.exchange:
+            return self._play(audio_path, timeout_s)
+
+    def stop(self) -> None:
+        """Interrupts the reply that is playing (firmware 0.7.0+)."""
+        self.port.write(b"S")
+
+    def _play(self, audio_path: str, timeout_s: float) -> bool:
         self._send(f"P{audio_path}")
         sent_at = time.monotonic()
         acknowledged = False
@@ -339,15 +362,324 @@ class EspSpeaker:
                 continue
             if "Downloading reply audio" in line or "Playing reply" in line:
                 acknowledged = True
-            if "Playback done" in line:
+            if "Playback done" in line or "Playback stopped" in line or "Nothing playing" in line:
                 return True
             if "Playback failed" in line:
                 return False
         print("Timed out waiting for the ESP32 to finish playing.")
         return False
 
-    def beep(self) -> None:
-        self.port.write(b"b")
+
+
+# ------------------------------------------------------------------- wake word
+
+DEFAULT_CUSTOM_WAKE_MODEL = Path(__file__).resolve().parent / "hi_neura.onnx"
+WAKE_THRESHOLD = 0.7  # "Alexa" scores ~1.0; "Alex said..." scored 0.63 in tests
+WAKE_COOLDOWN_SECONDS = 1.5
+WAKE_FRAME = 1280  # openWakeWord takes 80 ms frames of 16 kHz int16 audio
+# A wake phrase Whisper may have transcribed at the start of the question.
+WAKE_PREFIX = re.compile(
+    r"^\W*(alexa|(hi|hey|high|hay|hai)\W+(neura|nura|nora|neural|newra|noora|neera))\b\W*",
+    re.IGNORECASE,
+)
+
+
+class WakeWordDetector:
+    """openWakeWord running locally on the microphone stream."""
+
+    def __init__(self, model: str):
+        try:
+            import openwakeword
+            from openwakeword.model import Model
+            from openwakeword.utils import download_models
+        except ImportError:
+            sys.exit("The wake word needs openWakeWord: python -m pip install openwakeword")
+
+        if model.lower().endswith(".onnx"):
+            path = Path(model)
+            if not path.is_file():
+                sys.exit(f"Wake word model not found: {path}")
+            self.name = "Hi Neura" if path.name == DEFAULT_CUSTOM_WAKE_MODEL.name else path.stem
+            self.model = Model(wakeword_models=[str(path)], inference_framework="onnx")
+        else:
+            available = [p for p in openwakeword.get_pretrained_model_paths("onnx")
+                         if model.replace(" ", "_") in Path(p).name]
+            if not available or not all(Path(p).is_file() for p in available):
+                print(f"Downloading the '{model}' wake word model (one time)...")
+                download_models([model.replace(" ", "_")])
+            self.name = model.replace("_", " ").title()
+            self.model = Model(wakeword_models=[model], inference_framework="onnx")
+        self.pending = np.zeros(0, dtype=np.int16)
+        self.quiet_until = 0.0
+
+    def feed(self, samples_16k: np.ndarray) -> bool:
+        """Takes float samples at 16 kHz; returns True once per detection."""
+        pcm = (np.clip(samples_16k, -1, 1) * 32767).astype(np.int16)
+        self.pending = np.concatenate([self.pending, pcm])
+        detected = False
+        while len(self.pending) >= WAKE_FRAME:
+            frame, self.pending = self.pending[:WAKE_FRAME], self.pending[WAKE_FRAME:]
+            scores = self.model.predict(frame)
+            if max(scores.values()) >= WAKE_THRESHOLD and time.monotonic() >= self.quiet_until:
+                self.quiet_until = time.monotonic() + WAKE_COOLDOWN_SECONDS
+                self.model.reset()
+                detected = True
+        return detected
+
+
+class StreamResampler:
+    """Resamples mic blocks to 16 kHz for the wake word detector."""
+
+    def __init__(self, rate: int):
+        from math import gcd
+
+        divisor = gcd(rate, TARGET_RATE)
+        self.up, self.down = TARGET_RATE // divisor, rate // divisor
+
+    def __call__(self, block: np.ndarray) -> np.ndarray:
+        if self.up == self.down:
+            return block
+        from scipy.signal import resample_poly
+
+        return resample_poly(block, self.up, self.down)
+
+
+def strip_wake_phrase(text: str) -> str:
+    return WAKE_PREFIX.sub("", text).strip() or text.strip()
+
+
+SLEEP_PHRASES = (("go", "to", "sleep"), ("sleep", "now"), ("stop", "listening"),
+                 ("good", "night"), ("good", "bye"))
+SLEEP_WORDS = {"goodbye", "bye", "sleep", "goodnight"}
+NOT_A_COMMAND = {"dont", "not", "never", "no", "cant", "wont", "is", "are", "did", "do",
+                 "does", "why", "when", "how", "what", "who", "if", "should", "can"}
+
+
+def is_sleep_command(text: str) -> bool:
+    """Fixed phrases only; questions and negations never put it to sleep."""
+    words = re.findall(r"[a-z]+", text.lower().replace("'", ""))
+    if not words or len(words) > 6 or NOT_A_COMMAND & set(words):
+        return False
+    for phrase in SLEEP_PHRASES:
+        for i in range(len(words) - len(phrase) + 1):
+            if tuple(words[i:i + len(phrase)]) == phrase:
+                return True
+    return len(words) <= 3 and bool(SLEEP_WORDS & set(words))
+
+
+# ----------------------------------------------------------- listening states
+
+class UtteranceDetector:
+    """Energy-based speech detector, fed one mic block at a time."""
+
+    def __init__(self, threshold: float):
+        self.threshold = threshold
+        self.start_blocks = max(1, round(START_SECONDS / BLOCK_SECONDS))
+        self.preroll_blocks = round(PREROLL_SECONDS / BLOCK_SECONDS)
+        self.end_blocks = round(END_SILENCE_SECONDS / BLOCK_SECONDS)
+        self.min_voiced = round(MIN_SPEECH_SECONDS / BLOCK_SECONDS)
+        self.max_blocks = round(MAX_UTTERANCE_SECONDS / BLOCK_SECONDS)
+        self.reset()
+
+    def reset(self) -> None:
+        self.preroll: list[np.ndarray] = []
+        self.loud_run = 0
+        self.captured: list[np.ndarray] | None = None
+        self.voiced = 0
+        self.silent = 0
+
+    @property
+    def active(self) -> bool:
+        return self.captured is not None
+
+    def feed(self, block: np.ndarray) -> np.ndarray | None:
+        """Returns the samples of a finished utterance, else None."""
+        loud = np.sqrt(np.mean(block ** 2)) >= self.threshold
+        if self.captured is None:
+            self.preroll = (self.preroll + [block])[-self.preroll_blocks:]
+            self.loud_run = self.loud_run + 1 if loud else 0
+            if self.loud_run >= self.start_blocks:
+                self.captured, self.voiced, self.silent = list(self.preroll), self.loud_run, 0
+                print("Heard speech, recording...")
+            return None
+
+        self.captured.append(block)
+        self.voiced, self.silent = (self.voiced + 1, 0) if loud else (self.voiced, self.silent + 1)
+        if self.silent < self.end_blocks and len(self.captured) < self.max_blocks:
+            return None
+        captured, voiced = self.captured, self.voiced
+        self.reset()
+        if voiced < self.min_voiced:
+            print("Too short, ignored.")
+            return None
+        return np.concatenate(captured)
+
+
+class TurnManager:
+    """Runs each question in a worker thread so the microphone never stops.
+
+    Starting a new turn (or interrupting) bumps a generation counter: older
+    workers notice and drop their results, and the server cancels the older
+    request itself (HTTP 409)."""
+
+    def __init__(self, client: AssistantClient, args, esp: "EspSpeaker | None", on_sleep):
+        self.client, self.args, self.esp, self.on_sleep = client, args, esp, on_sleep
+        self.lock = threading.Lock()
+        self.generation = 0
+        self.phase = "idle"  # idle, thinking or speaking
+
+    def current_phase(self) -> str:
+        with self.lock:
+            return self.phase
+
+    def start(self, pcm: bytes) -> None:
+        was_speaking = self._new_generation("thinking")
+        if was_speaking:
+            self._stop_playback()
+        threading.Thread(target=self._run, args=(self.generation, pcm), daemon=True).start()
+
+    def interrupt(self) -> None:
+        if self._new_generation("idle"):
+            self._stop_playback()
+
+    def _new_generation(self, phase: str) -> bool:
+        with self.lock:
+            self.generation += 1
+            was_speaking = self.phase == "speaking"
+            self.phase = phase
+            return was_speaking
+
+    def _stop_playback(self) -> None:
+        if self.esp is not None:
+            self.esp.stop()
+        else:
+            stop_laptop_playback()
+
+    def _is_current(self, generation: int) -> bool:
+        with self.lock:
+            return generation == self.generation
+
+    def _set_phase(self, generation: int, phase: str) -> None:
+        with self.lock:
+            if generation == self.generation:
+                self.phase = phase
+
+    def _run(self, generation: int, pcm: bytes) -> None:
+        try:
+            self._answer(generation, pcm)
+        finally:
+            self._set_phase(generation, "idle")
+
+    def _answer(self, generation: int, pcm: bytes) -> None:
+        started = time.monotonic()
+        result = self.client.turn(pcm)
+        if result is None or not self._is_current(generation):
+            return
+        text = strip_wake_phrase(result["recognized_text"])
+        print("----------------------------------------")
+        print(f'You said:   "{text}"')
+        if is_sleep_command(text):
+            self.on_sleep()
+            return
+        if self.esp is not None and self.esp.voice_command(text) in ("executed", "ambiguous"):
+            print(f"({time.monotonic() - started:.1f} s)")
+            return
+        print(f"Assistant:  {result['assistant_text']}")
+        print(f"({time.monotonic() - started:.1f} s)")
+        print("----------------------------------------")
+        if self.args.no_play or not self._is_current(generation):
+            return
+        audio = None if self.esp is not None else self.client.reply_audio(result)
+        self._set_phase(generation, "speaking")
+        if not self._is_current(generation):
+            return
+        if self.esp is not None:
+            self.esp.play(result["audio"]["url"])
+        elif audio:
+            play_wav(audio, should_stop=lambda: not self._is_current(generation))
+
+
+def run_listening_loop(mic: "Microphone", threshold: float, turns: TurnManager,
+                       wake: WakeWordDetector | None, awake_seconds: float,
+                       sleep_requested: threading.Event) -> None:
+    """Sleeping: only the wake word counts. Awake: every utterance is a question.
+    While the assistant thinks, a new utterance replaces the question; while it
+    speaks, only the wake word interrupts (its own voice would trigger the
+    speech detector)."""
+    detector = UtteranceDetector(threshold)
+    resample = StreamResampler(mic.rate)
+    awake = wake is None
+    awake_until = 0.0
+    ignore_until = 0.0  # skip our own confirmation beep
+
+    def announce_sleep() -> None:
+        print(f'Sleeping. Say "{wake.name}" to wake me.')
+
+    if wake is not None:
+        announce_sleep()
+    else:
+        print("Listening (no wake word)...")
+
+    while True:
+        block = mic.next_block()
+        now = time.monotonic()
+        heard_wake = wake is not None and wake.feed(resample(block))
+        phase = turns.current_phase()
+
+        if heard_wake:
+            if phase != "idle":
+                turns.interrupt()
+                print("(interrupted)")
+            awake, awake_until = True, now + awake_seconds
+            detector.reset()
+            beep(880)
+            ignore_until = now + 0.3
+            print("Awake: listening...")
+            continue
+
+        if sleep_requested.is_set():
+            sleep_requested.clear()
+            awake = wake is None
+            detector.reset()
+            if wake is not None:
+                beep(440, 0.2)
+                ignore_until = now + 0.4
+                announce_sleep()
+            continue
+
+        if not awake or now < ignore_until:
+            continue
+        if phase == "speaking":
+            detector.reset()
+            awake_until = now + awake_seconds
+            continue
+
+        samples = detector.feed(block)
+        if detector.active or phase == "thinking":
+            awake_until = now + awake_seconds
+        if samples is not None:
+            awake_until = now + awake_seconds
+            if phase == "thinking":
+                print("(new question replaces the previous one)")
+            pcm = to_pcm16(resample_to_16k(samples.astype(np.float64), mic.rate))
+            if len(pcm) <= MAX_TURN_BYTES:
+                save_recording(turns.args, pcm)
+                print("Thinking...")
+                turns.start(pcm)
+            continue
+
+        if wake is not None and phase == "idle" and not detector.active and now > awake_until:
+            awake = False
+            beep(440, 0.2)
+            ignore_until = now + 0.4
+            print(f"No speech for {awake_seconds:.0f} s.")
+            announce_sleep()
+
+
+def save_recording(args, pcm: bytes) -> None:
+    if args.save_dir:
+        path = Path(args.save_dir) / f"laptop_{datetime.now():%Y%m%d_%H%M%S}.wav"
+        save_wav(path, pcm)
 
 
 # ------------------------------------------------------------------------ main
@@ -397,6 +729,13 @@ def main() -> None:
     parser.add_argument("--save-dir", default=str(DEFAULT_RECORDINGS),
                         help="where to save each utterance as WAV ('' to disable)")
     parser.add_argument("--input-device", help="microphone name or index (default: system default)")
+    parser.add_argument("--wake-model",
+                        help="wake word: a prebuilt name (alexa, hey_mycroft, ...) or a custom .onnx "
+                             "(default: tools/hi_neura.onnx if present, else alexa)")
+    parser.add_argument("--always-listen", action="store_true",
+                        help="no wake word: answer everything that sounds like speech")
+    parser.add_argument("--awake-seconds", type=float, default=60,
+                        help="go back to sleep after this long without speech (default 60)")
     args = parser.parse_args()
 
     device_id, token = device_credentials()
@@ -409,22 +748,26 @@ def main() -> None:
         handle_utterance(client, load_wav_as_pcm16(args.file), args, esp)
         return
 
+    wake = None
+    if not args.push_to_talk and not args.always_listen:
+        default_model = str(DEFAULT_CUSTOM_WAKE_MODEL) if DEFAULT_CUSTOM_WAKE_MODEL.is_file() else "alexa"
+        wake = WakeWordDetector(args.wake_model or default_model)
+        print(f'Wake word: "{wake.name}".')
+
     device = int(args.input_device) if args.input_device and args.input_device.isdigit() else args.input_device
     with Microphone(device) as mic:
         print(f"Microphone: {mic.name} ({mic.rate} Hz). Server: {args.url}. Ctrl+C quits.")
-        threshold = None if args.push_to_talk else calibrate(mic)
         try:
-            while True:
-                if args.push_to_talk:
+            if args.push_to_talk:
+                while True:
                     samples = record_push_to_talk(mic)
-                else:
-                    print("Listening...")
-                    samples = listen_for_utterance(mic, threshold)
-                if samples is None or len(samples) == 0:
-                    continue
-                pcm = to_pcm16(resample_to_16k(samples.astype(np.float64), mic.rate))
-                handle_utterance(client, pcm, args, esp)
-                mic.drain()  # skip audio captured while waiting (e.g. the reply playing)
+                    if len(samples) > 0:
+                        pcm = to_pcm16(resample_to_16k(samples.astype(np.float64), mic.rate))
+                        handle_utterance(client, pcm, args, esp)
+            threshold = calibrate(mic)
+            sleep_requested = threading.Event()
+            turns = TurnManager(client, args, esp, on_sleep=sleep_requested.set)
+            run_listening_loop(mic, threshold, turns, wake, args.awake_seconds, sleep_requested)
         except KeyboardInterrupt:
             print("\nBye.")
 

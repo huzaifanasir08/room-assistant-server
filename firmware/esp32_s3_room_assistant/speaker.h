@@ -12,8 +12,15 @@ constexpr int8_t AMP_PIN_SD = 10;
 
 void speakerBegin();
 
-// Plays mono signed 16-bit samples at the given rate. Blocks until done.
-bool speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz);
+enum class PlayResult { Done, Stopped, Failed };
+
+// Returns true when playback should stop early (checked about every 30 ms).
+using StopCheck = bool (*)();
+
+// Plays mono signed 16-bit samples at the given rate. Blocks until done, or
+// until `shouldStop` returns true.
+PlayResult speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz,
+                       StopCheck shouldStop = nullptr);
 
 // Plays a sine tone, to check the speaker wiring without the server.
 bool speakerBeep(uint32_t frequencyHz, uint32_t durationMs);

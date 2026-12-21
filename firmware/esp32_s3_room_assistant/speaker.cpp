@@ -57,13 +57,19 @@ void speakerBegin() {
   digitalWrite(AMP_PIN_SD, LOW);
 }
 
-bool speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz) {
+PlayResult speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz,
+                       StopCheck shouldStop) {
   if (!start(sampleRateHz)) {
-    return false;
+    return PlayResult::Failed;
   }
 
   bool ok = true;
+  bool stopped = false;
   for (size_t offset = 0; offset < count && ok; offset += CHUNK_FRAMES) {
+    if (shouldStop != nullptr && shouldStop()) {
+      stopped = true;
+      break;
+    }
     const size_t frames = min(CHUNK_FRAMES, count - offset);
     for (size_t i = 0; i < frames; ++i) {
       const int16_t sample = scaled(samples[offset + i]);
@@ -76,8 +82,9 @@ bool speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz) {
   stop(sampleRateHz);
   if (!ok) {
     Serial.println("Speaker write failed.");
+    return PlayResult::Failed;
   }
-  return ok;
+  return stopped ? PlayResult::Stopped : PlayResult::Done;
 }
 
 bool speakerBeep(uint32_t frequencyHz, uint32_t durationMs) {
