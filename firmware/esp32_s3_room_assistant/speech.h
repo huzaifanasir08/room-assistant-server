@@ -3,8 +3,8 @@
 #include <Arduino.h>
 
 // On-board speech recognition (Espressif ESP-SR, runs without internet):
-// the "Alexa" wake word (WakeNet9) and a few fixed light commands (MultiNet7),
-// through sr_engine.c.
+// the "Alexa" wake word (WakeNet9) and fixed commands for the four relays
+// (MultiNet7), through sr_engine.c.
 //
 // ESP-SR reads the microphone in its own tasks. Every block it reads is also
 // copied into a 2-second buffer, which hands-free listening (listen.cpp)
@@ -15,13 +15,15 @@
 // firmware/tools/build_srmodels.py). Without them speechBegin() returns false
 // and the firmware falls back to reading the microphone directly.
 
-enum class SpeechCommand { None, LightOn, LightOff, Sleep };
+enum class SpeechCommand { None, Switch, Sleep };
 
 struct HeardCommand {
   SpeechCommand command = SpeechCommand::None;
-  // A bare phrase ("light on", "lights off") rather than a full one ("turn on
-  // the light"). Bare phrases also match questions such as "is the light on",
-  // so online they are left to the server.
+  uint8_t onMask = 0;   // Switch: relays to switch on (relays.h bits)
+  uint8_t offMask = 0;  // Switch: relays to switch off
+  // A bare phrase ("fan on", "lights off") rather than a full one ("turn on
+  // the fan"). Bare phrases also match questions such as "is the fan on", so
+  // online they are left to the server.
   bool bare = false;
   float probability = 0.0f;
   unsigned long heardAt = 0;  // millis()
@@ -47,7 +49,8 @@ bool speechTakeCommand(HeardCommand* heard);
 bool speechTakeTimeout();
 // The last command heard, for diagnostics.
 HeardCommand speechLastCommand();
-const char* speechCommandName(SpeechCommand command);
+// "fan on", "wall + roof off", "everything on", "go to sleep", "none".
+String speechCommandName(const HeardCommand& heard);
 
 // Wake word sensitivity: 0.4-0.9999, lower wakes more easily (also falsely).
 // 0 = the model's own threshold. Returns false if refused.

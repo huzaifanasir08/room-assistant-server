@@ -4,7 +4,10 @@
 #include <driver/gpio.h>
 
 const RelayChannel RELAYS[RELAY_COUNT] = {
-    {"light", "Light", 11},
+    {"wall", "Wall light", 11},
+    {"roof", "Roof light", 12},
+    {"fan", "Fan", 13},
+    {"socket", "Socket", 14},
 };
 
 namespace {
@@ -13,6 +16,7 @@ constexpr const char* PREFS_NAMESPACE = "relays";
 constexpr const char* PREFS_ACTIVE_HIGH = "activeHigh";
 
 bool states[RELAY_COUNT] = {};
+uint32_t changeCount = 0;
 bool activeHigh = false;
 
 void drive(size_t index, bool on) {
@@ -60,7 +64,8 @@ int indexForName(const String& name) {
 }
 
 void printUsage() {
-  Serial.println("Relay commands: c light <on|off|toggle>, c status, c polarity <low|high>");
+  Serial.println("Relay commands: c <wall|roof|fan|socket> <on|off|toggle>, c all <on|off>, "
+                 "c status, c polarity <low|high>");
 }
 
 bool setPolarity(const String& value) {
@@ -74,7 +79,7 @@ bool setPolarity(const String& value) {
   prefs.putBool(PREFS_ACTIVE_HIGH, activeHigh);
   prefs.end();
   configureAll();
-  Serial.printf("Relay polarity saved: %s. Relay is now off.\n", polarityName());
+  Serial.printf("Relay polarity saved: %s. All relays are now off.\n", polarityName());
   return true;
 }
 
@@ -99,18 +104,47 @@ void relaySet(size_t index, bool on) {
     return;
   }
   drive(index, on);
+  changeCount++;
   const bool changed = states[index] != on;
   states[index] = on;
   Serial.printf("%s %s%s\n", RELAYS[index].label, on ? "ON" : "OFF", changed ? "" : " (unchanged)");
+}
+
+void relaysApply(uint8_t mask, bool on) {
+  bool first = true;
+  for (size_t i = 0; i < RELAY_COUNT; ++i) {
+    if ((mask & relayBit(i)) == 0) {
+      continue;
+    }
+    if (!first) {
+      delay(30);
+    }
+    first = false;
+    relaySet(i, on);
+  }
 }
 
 bool relayIsOn(size_t index) {
   return index < RELAY_COUNT && states[index];
 }
 
+uint8_t relaysOnMask() {
+  uint8_t mask = 0;
+  for (size_t i = 0; i < RELAY_COUNT; ++i) {
+    if (states[i]) {
+      mask |= relayBit(i);
+    }
+  }
+  return mask;
+}
+
+uint32_t relaysChangeCount() {
+  return changeCount;
+}
+
 void relaysPrintStatus() {
   for (size_t i = 0; i < RELAY_COUNT; ++i) {
-    Serial.printf("  %-8s %s (GPIO%d)\n", RELAYS[i].label, states[i] ? "ON" : "off", RELAYS[i].pin);
+    Serial.printf("  %-10s %s (GPIO%d)\n", RELAYS[i].label, states[i] ? "ON" : "off", RELAYS[i].pin);
   }
   Serial.printf("  Polarity: %s\n", polarityName());
 }
@@ -152,9 +186,7 @@ bool relayManualCommand(const String& command) {
       printUsage();
       return false;
     }
-    for (size_t i = 0; i < RELAY_COUNT; ++i) {
-      relaySet(i, action == "on");
-    }
+    relaysApply(RELAYS_ALL, action == "on");
     return true;
   }
 
@@ -181,6 +213,13 @@ void relayContactTest() {
   const char* state = lowReads == READS ? "CLOSED (connected to GND)"
                       : lowReads == 0   ? "OPEN"
                                         : "FLICKERING (loose wire?)";
-  Serial.printf("Contact test (GPIO%d): %s   [Light relay is %s]\n", CONTACT_TEST_PIN, state,
-                relayIsOn(RELAY_LIGHT) ? "ON" : "off");
+  Serial.printf("Contact test (GPIO%d): %s   [relays on:", CONTACT_TEST_PIN, state);
+  bool any = false;
+  for (size_t i = 0; i < RELAY_COUNT; ++i) {
+    if (relayIsOn(i)) {
+      Serial.printf(" %s", RELAYS[i].name);
+      any = true;
+    }
+  }
+  Serial.println(any ? "]" : " none]");
 }

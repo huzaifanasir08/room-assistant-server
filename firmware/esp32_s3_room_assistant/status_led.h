@@ -5,7 +5,7 @@
 // The DevKitC-1's RGB LED (GPIO48) shows what the assistant is doing, so it
 // can be used without the serial monitor (and while the speaker is silent):
 //   off = asleep, blue = awake, yellow = thinking (waiting for the server),
-//   green flash = light command done, short red blink every 2 s = offline.
+//   green flash = device command done, short red blink every 2 s = offline.
 enum class LedMode { Asleep, Awake, Thinking };
 
 void ledSetMode(LedMode mode);

@@ -23,6 +23,9 @@ typedef struct {
   const char *text;  // English phrase, e.g. "turn on the light"
 } sr_engine_phrase_t;
 
+// MultiNet reports a phrase as soon as it matches, which can be before the
+// speaker has finished ("turn on the fan" in "turn on the fan and the
+// socket"); the caller compares the time with the end of the utterance.
 typedef enum {
   SR_ENGINE_EVENT_WAKE,     // the wake word was heard
   SR_ENGINE_EVENT_COMMAND,  // a phrase was recognized
@@ -49,9 +52,11 @@ bool sr_engine_set_wake_threshold(float threshold);
 // MultiNet's detection threshold (0-1; lower accepts less certain matches).
 void sr_engine_set_command_threshold(float threshold);
 // Counters for diagnostics: windows opened by speech, ended by silence, by
-// timeout, and the audio replayed into the last window, in samples.
+// timeout, the audio replayed into the last window (in samples), and the
+// phrases MultiNet refused at start (no phonemes, or not accepted).
 typedef struct {
   uint32_t speech_windows, silence_ends, timeouts, detections, last_cache_samples;
+  uint32_t phrases_rejected;
 } sr_engine_stats_t;
 sr_engine_stats_t sr_engine_stats(void);
 // Stops and restarts reading the microphone and recognizing.

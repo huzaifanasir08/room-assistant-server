@@ -5,6 +5,7 @@
 #include <freertos/stream_buffer.h>
 
 #include "mic.h"
+#include "relays.h"
 #include "sr_engine.h"
 
 namespace {
@@ -17,24 +18,71 @@ constexpr size_t TAP_BYTES = MIC_SAMPLE_RATE_HZ * 2 * sizeof(int16_t);  // 2 s
 //            "a lexicon") woke it; the server's check then puts it back to sleep.
 constexpr float DEFAULT_WAKE_THRESHOLD = 0.55f;
 
-enum CommandId {
-  CMD_LIGHT_ON,
-  CMD_LIGHT_OFF,
-  CMD_SLEEP,
-  CMD_LIGHT_ON_BARE,
-  CMD_LIGHT_OFF_BARE,
-};
+// A command id holds the action: relay mask * 2 + on, plus CMD_BARE for a
+// bare phrase ("fan on"); "go to sleep" is CMD_SLEEP.
+constexpr int CMD_BARE = 64;
+constexpr int CMD_SLEEP = 200;
 
-// MultiNet matches these phrases only. Bare forms ("light on") also cover a
-// command whose first words were spoken during the wake word.
-const sr_engine_phrase_t PHRASES[] = {
-    {CMD_LIGHT_ON, "turn on the light"},       {CMD_LIGHT_ON, "switch on the light"},
-    {CMD_LIGHT_ON, "turn the light on"},       {CMD_LIGHT_OFF, "turn off the light"},
-    {CMD_LIGHT_OFF, "switch off the light"},   {CMD_LIGHT_OFF, "turn the light off"},
-    {CMD_SLEEP, "go to sleep"},                {CMD_LIGHT_ON_BARE, "lights on"},
-    {CMD_LIGHT_ON_BARE, "light on"},           {CMD_LIGHT_OFF_BARE, "lights off"},
-    {CMD_LIGHT_OFF_BARE, "light off"},
+constexpr int commandId(uint8_t mask, bool on, bool bare) {
+  return mask * 2 + (on ? 1 : 0) + (bare ? CMD_BARE : 0);
+}
+
+// What a phrase calls a target; "the" is added where English needs it.
+struct Target {
+  const char* name;
+  uint8_t mask;
+  bool article;  // "turn on the fan", but "turn on everything"
 };
+const Target TARGETS[] = {
+    {"wall light", relayBit(RELAY_WALL), true},
+    {"roof light", relayBit(RELAY_ROOF), true},
+    {"fan", relayBit(RELAY_FAN), true},
+    {"socket", relayBit(RELAY_SOCKET), true},
+    {"light", RELAYS_LIGHTS, true},
+    {"lights", RELAYS_LIGHTS, true},
+    {"everything", RELAYS_ALL, false},
+};
+constexpr size_t MAX_PHRASES = 100;
+constexpr size_t PHRASE_TEXT = 64;  // ESP-SR allows 63 characters
+sr_engine_phrase_t* phrases = nullptr;
+char (*phraseTexts)[PHRASE_TEXT] = nullptr;
+size_t phraseCount = 0;
+
+void addPhrase(int id, const char* format, const char* a, const char* b = "") {
+  if (phraseCount >= MAX_PHRASES) {
+    return;
+  }
+  snprintf(phraseTexts[phraseCount], PHRASE_TEXT, format, a, b);
+  phrases[phraseCount] = {id, phraseTexts[phraseCount]};
+  phraseCount++;
+}
+
+// MultiNet matches these phrases only (57). Online, the full ones run on the
+// board and the bare ones go to the server; offline, all count. Combinations
+// of two devices are left out: MultiNet reports "turn on the fan" before "and
+// the socket" is said (0 of 12 pairs right in a test), and fragments such as
+// "and the socket" were never recognized. Kept while the recognizer runs.
+bool buildPhrases() {
+  phrases = static_cast<sr_engine_phrase_t*>(ps_malloc(MAX_PHRASES * sizeof(sr_engine_phrase_t)));
+  phraseTexts = static_cast<char (*)[PHRASE_TEXT]>(ps_malloc(MAX_PHRASES * PHRASE_TEXT));
+  if (phrases == nullptr || phraseTexts == nullptr) {
+    return false;
+  }
+  for (const bool on : {true, false}) {
+    const char* state = on ? "on" : "off";
+    for (const Target& t : TARGETS) {
+      char target[32];
+      snprintf(target, sizeof(target), "%s%s", t.article ? "the " : "", t.name);
+      const int full = commandId(t.mask, on, false);
+      addPhrase(full, on ? "turn on %s" : "turn off %s", target);
+      addPhrase(full, on ? "switch on %s" : "switch off %s", target);
+      addPhrase(full, "turn %s %s", target, state);
+      addPhrase(commandId(t.mask, on, true), "%s %s", t.name, state);
+    }
+  }
+  addPhrase(CMD_SLEEP, "%s%s", "go to sleep");
+  return true;
+}
 
 bool running = false;
 bool paused = false;
@@ -71,28 +119,20 @@ esp_err_t fillAudio(void* out, size_t len, size_t* bytesRead) {
   return ESP_OK;
 }
 
-HeardCommand toHeardCommand(int commandId, float probability) {
+HeardCommand toHeardCommand(int id, float probability) {
   HeardCommand heard;
   heard.probability = probability;
   heard.heardAt = millis();
-  switch (commandId) {
-    case CMD_LIGHT_ON_BARE:
-      heard.bare = true;
-      [[fallthrough]];
-    case CMD_LIGHT_ON:
-      heard.command = SpeechCommand::LightOn;
-      break;
-    case CMD_LIGHT_OFF_BARE:
-      heard.bare = true;
-      [[fallthrough]];
-    case CMD_LIGHT_OFF:
-      heard.command = SpeechCommand::LightOff;
-      break;
-    case CMD_SLEEP:
-      heard.command = SpeechCommand::Sleep;
-      break;
-    default:
-      break;
+  if (id == CMD_SLEEP) {
+    heard.command = SpeechCommand::Sleep;
+    return heard;
+  }
+  heard.bare = id >= CMD_BARE;
+  const int action = id % CMD_BARE;
+  const uint8_t mask = static_cast<uint8_t>(action / 2) & RELAYS_ALL;
+  (action % 2 == 1 ? heard.onMask : heard.offMask) = mask;
+  if (mask != 0) {
+    heard.command = SpeechCommand::Switch;
   }
   return heard;
 }
@@ -105,6 +145,9 @@ void onSpeechEvent(sr_engine_event_t event, int commandId, float probability) {
       break;
     case SR_ENGINE_EVENT_COMMAND: {
       const HeardCommand heard = toHeardCommand(commandId, probability);
+      if (heard.command == SpeechCommand::None) {
+        break;
+      }
       portENTER_CRITICAL(&commandLock);
       lastCommand = heard;
       commandPending = true;
@@ -141,8 +184,11 @@ bool speechBegin() {
   }
   tap = xStreamBufferCreateStatic(TAP_BYTES, sizeof(int16_t), tapStorage, &tapControl);
 
-  const esp_err_t result =
-      sr_engine_start(fillAudio, PHRASES, sizeof(PHRASES) / sizeof(PHRASES[0]), onSpeechEvent);
+  if (!buildPhrases()) {
+    Serial.println("On-board speech: no PSRAM for the command phrases.");
+    return false;
+  }
+  const esp_err_t result = sr_engine_start(fillAudio, phrases, phraseCount, onSpeechEvent);
   if (result != ESP_OK) {
     // A failed start leaves the models loaded but no tasks running; the
     // board then works without on-board speech until the next restart.
@@ -160,7 +206,12 @@ bool speechBegin() {
   if (wakeThreshold > 0.0f) {
     sr_engine_set_wake_threshold(wakeThreshold);
   }
-  Serial.println("On-board speech ready: wake word \"Alexa\", light commands.");
+  const uint32_t rejected = sr_engine_stats().phrases_rejected;
+  Serial.printf("On-board speech ready: wake word \"Alexa\", %u command phrases", static_cast<unsigned>(phraseCount));
+  if (rejected > 0) {
+    Serial.printf(" (%lu NOT accepted by the recognizer)", (unsigned long)rejected);
+  }
+  Serial.println(".");
   return true;
 }
 
@@ -206,13 +257,48 @@ HeardCommand speechLastCommand() {
   return heard;
 }
 
-const char* speechCommandName(SpeechCommand command) {
-  switch (command) {
-    case SpeechCommand::LightOn: return "light on";
-    case SpeechCommand::LightOff: return "light off";
-    case SpeechCommand::Sleep: return "go to sleep";
-    default: return "none";
+namespace {
+
+void appendDevices(String* name, uint8_t mask, const char* state) {
+  if (mask == 0) {
+    return;
   }
+  if (name->length() > 0) {
+    *name += ", ";
+  }
+  if (mask == RELAYS_ALL) {
+    *name += "everything";
+  } else {
+    bool first = true;
+    for (size_t i = 0; i < RELAY_COUNT; ++i) {
+      if (mask & relayBit(i)) {
+        if (!first) {
+          *name += " + ";
+        }
+        *name += RELAYS[i].name;
+        first = false;
+      }
+    }
+  }
+  *name += ' ';
+  *name += state;
+}
+
+}  // namespace
+
+String speechCommandName(const HeardCommand& heard) {
+  switch (heard.command) {
+    case SpeechCommand::Sleep:
+      return "go to sleep";
+    case SpeechCommand::Switch:
+      break;
+    default:
+      return "none";
+  }
+  String name;
+  appendDevices(&name, heard.onMask, "on");
+  appendDevices(&name, heard.offMask, "off");
+  return name;
 }
 
 bool speechSetWakeThreshold(float threshold) {

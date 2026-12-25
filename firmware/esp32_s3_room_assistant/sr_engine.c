@@ -254,6 +254,7 @@ esp_err_t sr_engine_start(sr_engine_fill_cb fill, const sr_engine_phrase_t *phra
     char *phonemes = flite_g2p(phrases[i].text, 1);
     if (phonemes == NULL) {
       log_e("no phonemes for '%s'", phrases[i].text);
+      stats.phrases_rejected++;
       continue;
     }
     esp_mn_commands_phoneme_add(phrases[i].command_id, phrases[i].text, phonemes);
@@ -264,6 +265,7 @@ esp_err_t sr_engine_start(sr_engine_fill_cb fill, const sr_engine_phrase_t *phra
     for (int i = 0; i < errors->num; i++) {
       log_e("command %d was not accepted", errors->phrases[i]->command_id);
     }
+    stats.phrases_rejected += errors->num;
   }
 
   fill_cb = fill;
@@ -295,7 +297,7 @@ void sr_engine_set_command_threshold(float threshold) {
 
 sr_engine_stats_t sr_engine_stats(void) {
   sr_engine_stats_t copy = {stats.speech_windows, stats.silence_ends, stats.timeouts,
-                            stats.detections, stats.last_cache_samples};
+                            stats.detections, stats.last_cache_samples, stats.phrases_rejected};
   return copy;
 }
 
@@ -328,7 +330,7 @@ bool sr_engine_set_wake_threshold(float threshold) {
 }
 void sr_engine_set_command_threshold(float threshold) { (void)threshold; }
 sr_engine_stats_t sr_engine_stats(void) {
-  sr_engine_stats_t empty = {0, 0, 0, 0, 0};
+  sr_engine_stats_t empty = {0, 0, 0, 0, 0, 0};
   return empty;
 }
 void sr_engine_pause(void) {}

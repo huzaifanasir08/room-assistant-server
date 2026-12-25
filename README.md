@@ -249,16 +249,27 @@ curl --fail https://assistant.huzaifanasir.dev/health
 
 The firmware in
 [firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
-(v0.10.0) runs on its own once powered (a USB phone charger is enough): it
-listens with the INMP441 from boot, talks to the server over HTTPS, and keeps
-working for the light when the internet is down.
+(v0.11.0) runs on its own once powered (a USB phone charger is enough): it
+listens with the INMP441 from boot, talks to the server over HTTPS, and
+switches four devices (wall light, roof light, fan, socket), also when the
+internet is down.
 
 | | Internet up | Internet down |
 |---|---|---|
 | Asleep | the board listens for "Alexa" itself; nothing is sent | same |
-| "Alexa, question" | sent to the server, answer printed and played | says "I'm offline. I can only switch the light." |
-| "Alexa, turn on/off the light" | recognized on the board and switched at once; unclear cases go through the server's allow-list below | recognized on the board, no internet needed |
+| "Alexa, question" | sent to the server, answer printed and played | says "I'm offline. I can only switch the lights, the fan and the socket." |
+| "Alexa, turn on the fan" | recognized on the board and switched at once; the server checks it in the background | recognized on the board, no internet needed |
+| "Alexa, turn on the fan and turn off the socket" | the board may switch only the fan at once; the server's transcript then completes it (about 5 s) | the board switches the part it heard and says it ("Fan on."); say the rest again |
 | "go to sleep" / a minute without a question | back to sleep | back to sleep |
+
+| Device | Say | Relay |
+|---|---|---|
+| Wall light | "wall light" | IN1, GPIO11 |
+| Roof light | "roof light" (also ceiling, main, top light) | IN2, GPIO12 |
+| Fan | "fan" | IN3, GPIO13 |
+| Socket | "socket" (also plug, outlet) | IN4, GPIO14 |
+| Both lights | "the light", "the lights", "both/all lights" | IN1 + IN2 |
+| All four | "everything", "all" | all |
 
 How it works:
 
@@ -285,36 +296,60 @@ How it works:
   lexicon"). When the wake word fired well inside a recording, the board asks
   the server to confirm "Alexa" is in the transcript (`X-Wake-Word: required`)
   and goes back to sleep, silently, if it isn't. `T0.6` makes it stricter.
-- **Light commands on the board first.** The board itself recognizes fixed
-  phrases (MultiNet7 English): "turn on/off the light", "switch on/off the
-  light", "turn the light on/off", "go to sleep", and the short "lights
-  on/off", "light on/off". It listens for them for about 6 seconds after
-  "Alexa", and all the time while awake (not while a reply plays, so the
-  reply's words can't switch the light). Online, a full phrase in an
-  utterance no longer than 3.5 s is carried out on the board within about a
-  second, with no upload; the short phrases (which "is the light on?" also
-  matches), longer sentences and everything else go to the server, whose
-  allow-list handles questions, negations and other devices. Measured with
-  Piper clips: right after "Alexa" the board recognized 20 of 24 commands; while
-  already awake, without "Alexa", only about 3 in 10 (Espressif's command model
-  does best in a window that opens at the wake word). What it misses goes to the
-  server and is still switched, about 5 s later. In about 100 tries it never
-  picked a wrong command. A known limit: a short negation such as "don't turn
-  on the light" can still match on the board; the board says "Light on." so it
-  is noticed.
+- **Device commands on the board first.** The board itself recognizes 57
+  fixed phrases (MultiNet7 English), built from the names in the table above
+  (the four devices, "the light(s)", "everything"): "turn on/off the X",
+  "switch on/off the X", "turn the X on/off", the short "X on/off" and "go to
+  sleep". It listens for them for about 6 seconds after "Alexa", and all the
+  time while awake (not while a reply plays, so the reply's words can't switch
+  anything). It decides when the utterance ends. Online, a full phrase in an
+  utterance no longer than 4.5 s is carried out on the board within about a
+  second; the short phrases (which "is the fan on?" also matches), a phrase
+  heard more than 1 s before the end (more words followed) and everything else
+  go to the server's transcript and the allow-list below.
+- **The server checks board commands.** Online, the utterance behind every
+  command the board carried out is also sent to the server in the
+  background (the board keeps listening). If the transcript asks for
+  something else, the board corrects itself and says the result: "turn on
+  the fan and the socket" heard on the board as "fan on" gets the socket
+  switched too, a device the server heard the other way is flipped, and
+  "don't turn on the fan" gets the fan switched back. What the server didn't
+  mention stays as the board left it. If anything was switched again in the
+  meantime, the correction is skipped; one check runs at a time. The server's
+  speech recognition (Whisper tiny.en) sometimes garbles a combination ("turn
+  off the wall late in the fan"); then nothing can be added and the board's
+  part stays.
+  Measured with Piper clips in 6 voices played through PC speakers, right
+  after "Alexa": single devices, "the light" and "everything" 18-25 of 36
+  right, none switched the wrong device. Two devices in one sentence can't be
+  told apart on the board: MultiNet reports "turn on the fan" before "and the
+  socket" is said (0 of 18 combinations right, with pair phrases and with a
+  follow-on window for "and the socket"), and its report comes too late to
+  tell from timing, so the server check above completes them. While already awake, without
+  "Alexa", the board catches only about 3 in 10 commands (Espressif's command
+  model does best in a window that opens at the wake word). What it misses goes
+  to the server and is still switched, about 5 s later. A known limit: a short
+  negation such as "don't turn on the fan" can still match on the board; the
+  board says "Fan on." so it is noticed.
 - **Offline.** When the server can't be reached, all of those phrases work
-  after "Alexa"; anything else ends with "I'm offline". The board counts as offline when Wi-Fi is down, the clock
+  after "Alexa" (the short ones too); anything else ends with "I'm offline".
+  A combination such as "turn on the fan and the socket" needs the server:
+  offline the board carries out the part it heard and says it ("Fan on."),
+  so say "turn on the socket" next. The board counts as offline when Wi-Fi is down, the clock
   isn't set yet (HTTPS needs it), or the last request got no answer; heartbeats
   every 30 seconds bring it back online. Wi-Fi reconnects, the clock sync, the
   heartbeat and reopening a dropped server connection (a new TLS handshake
   takes 4-6 s) all run in a background task, so neither a dead router nor a
   slow handshake keeps the board from hearing commands.
 - **Spoken offline replies.** The ESP32 has no English text-to-speech, so the
-  few things it says without the server ("Light on.", "Light off.", "I'm
-  offline...", "Going to sleep.", "Only the light is connected.", "I can't
-  reach the server right now.") are clips recorded once with the server's own
-  Piper voice by [firmware/tools/make_voice_clips.py](firmware/tools/make_voice_clips.py)
-  into `voice_clips.h` (16 kHz, about 250 KB of flash).
+  things it says itself ("Wall light on.", "Fan off.", "Lights on.",
+  "Everything off.", "I'm offline...", "Going to sleep.", "That isn't
+  connected.", "I can't reach the server right now.") are 16 clips recorded
+  once with the server's own Piper voice by
+  [firmware/tools/make_voice_clips.py](firmware/tools/make_voice_clips.py)
+  into `voice_clips.h` (16 kHz IMA ADPCM, 134 KB of flash). A command for
+  several devices plays one clip each ("Fan on." "Socket off."), or "Lights
+  on." / "Everything on." for both lights / all four.
 - **Fast over a slow link.** The board's TCP window is fixed at 5.7 KB, which
   limits it to about 12 KB/s over the ~0.5 s round trip to the VPS. So
   questions are sent as IMA ADPCM (a quarter of the size of 16-bit PCM), the
@@ -382,32 +417,51 @@ on (the firmware trusts Let's Encrypt's ISRG Root X1 and X2); plain HTTP is
 allowed only when `secrets.h` defines `ALLOW_INSECURE_LAN_HTTP`.
 The turn request waits up to 65 seconds for the reply (the `HTTPClient` maximum).
 
-Relay control (Stage 8) runs entirely on the ESP32. The language model never
-switches anything: after each turn the firmware compares the recognized text
-with a fixed set of phrases ("turn on the light", "lights off", "switch off the
-lamp", ...). If one matches, it switches the relay, beeps, and skips the spoken
-reply (it says "Light on/off." instead). Questions and negations ("is the light on", "don't turn on the light")
-never switch anything (nor does any text ending in "?", because speech
-recognition sometimes drops the question word: "the light on?"), and asking for a device that is not connected ("turn on
-the fan") is refused. Serial commands: `c light <on|off|toggle>`, `c status`,
-`c polarity <low|high>` (saved in flash; single-relay boards are either active
-low or active high), and `V<text>` to test a phrase without speaking it. `k`
-reports whether a wire on GPIO15 is connected to GND, which finds NO and NC on
-unlabeled relay terminals without a multimeter (at rest, COM is connected to
-NC). The relay is off at boot and after a reset.
+Relay control runs entirely on the ESP32. The language model never switches
+anything: after each turn the firmware checks the recognized text against a
+fixed allow-list ([voice_commands.h](firmware/esp32_s3_room_assistant/voice_commands.h)).
+It needs a command verb ("turn", "switch", ...) or only command words
+("fan and socket on"), a device from the table above and "on" or "off". The
+sentence is split into clauses at "and"/"then", so "turn on the fan and turn
+off the socket" does both, and a clause without "on"/"off" takes it from the
+one before (or after): "turn on the fan and the socket", "turn the fan and the
+socket on". If it matches, the board switches the relays and says what it did
+instead of playing the spoken reply. Nothing is switched (no command, or two
+beeps) for:
+
+- questions and negations ("is the fan on", "don't turn on the fan"), and any
+  text ending in "?", because speech recognition sometimes drops the question
+  word ("the light on?");
+- exceptions ("turn off everything except the fan", "... but not the
+  socket"): a partly understood sentence must never switch the wrong thing;
+- "on" and "off" in one clause, or one device asked to be both;
+- a device that is not connected ("turn on the TV", also AC and heater: "That
+  isn't connected.").
+
+Serial commands: `c <wall|roof|fan|socket> <on|off|toggle>`, `c all
+<on|off>`, `c status`, `c polarity <low|high>` (saved in flash, for all four;
+relay boards are either active low or active high), and `V<text>` to test a
+sentence without speaking it. `k` reports whether a wire on GPIO15 is
+connected to GND, which finds NO and NC on unlabeled relay terminals without a
+multimeter (at rest, COM is connected to NC). All relays are off at boot and
+after a reset; switching several, the board switches them 30 ms apart.
 
 Firmware wiring (ESP32-S3 N16R8): INMP441 SCK→GPIO4, WS→GPIO5, SD→GPIO6,
 L/R→GND (left slot), VDD→3V3. MAX98357A BCLK→GPIO7, LRC→GPIO8, DIN→GPIO9,
 SD→GPIO10, VIN→5V; the firmware holds SD low (amplifier off) except while
-playing. 1-channel 5 V relay module (Songle SRD-05VDC-SL-C):
-IN→GPIO11, VCC→5V, GND→GND; the coil does not switch on 3V3. On the 220 V side,
-live goes through a fuse to COM and NO goes to the appliance; NC stays unused.
-In the default active-low mode the pin is driven open-drain, so the relay stays
-off while the ESP32 is booting or unpowered. Arduino
+playing. 4-channel 5 V relay board: IN1→GPIO11 (wall light), IN2→GPIO12
+(roof light), IN3→GPIO13 (fan), IN4→GPIO14 (socket), VCC→5 V from the phone
+charger (not the ESP32's 5V pin), GND→GND shared with the ESP32; the coils do
+not switch on 3V3. On the 220 V side, per relay, live goes through a fuse to
+COM and NO goes to the device; NC stays unused. Each contact is rated 10 A /
+250 V AC; the fan is an inductive load and the socket can carry anything
+plugged into it, so keep the fuse rated for what is connected. In the default
+active-low mode the pins are driven open-drain, so the relays stay off while
+the ESP32 is booting or unpowered. Arduino
 IDE board settings: ESP32S3 Dev Module, Flash Size 16MB, PSRAM "OPI PSRAM", USB
 CDC On Boot "Enabled", Partition Scheme "ESP SR 16M". Without the laptop, power
-the board from a USB phone charger; the amplifier's VIN and the relay's VCC
-need 5 V from that charger too (shared GND).
+the board from a USB phone charger; the amplifier's VIN and the relay board's
+VCC need 5 V from that charger too (shared GND).
 
 ## Local development
 

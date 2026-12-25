@@ -16,12 +16,22 @@
 #include "status_led.h"
 #include "voice_commands.h"
 
+#include <atomic>
+
+// What the board does with a command it recognized (takeBoardCommand). Declared
+// here, before the prototypes the Arduino build adds.
+enum class BoardDecision {
+  None,       // no command heard during the utterance
+  Run,        // carry it out on the board
+  AskServer,  // online: send the utterance to the server instead
+};
+
 // Arduino IDE board settings: ESP32S3 Dev Module, Flash Size 16MB,
 // PSRAM "OPI PSRAM", USB CDC On Boot "Enabled",
 // Partition Scheme "ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)".
 // The speech models are flashed once with the sketch; see README.
 
-constexpr const char* FIRMWARE_VERSION = "0.10.0";
+constexpr const char* FIRMWARE_VERSION = "0.11.0";
 
 constexpr unsigned long WIFI_RETRY_MS = 30000;
 constexpr unsigned long HTTP_RETRY_MS = 10000;
@@ -46,11 +56,19 @@ constexpr const char* WAKE_WORD_NAME = "Alexa";
 constexpr unsigned long WAKE_INSIDE_MARGIN_MS = 400;
 // The on-board command window is about 6 s; this ends it if no timeout came.
 constexpr unsigned long OFFLINE_COMMAND_MAX_MS = 9000;
-// Online, a light command recognized on the board is carried out there (no
-// upload) if it was a full phrase ("turn on the light"), at least this
-// probable, and the utterance was no longer than a command.
+// Online, a device command recognized on the board is carried out there (no
+// upload) if it was a full phrase ("turn on the fan"), at least this
+// probable, and the utterance was no longer than a command (the longest,
+// "Alexa, turn off the wall light and the socket", takes about 4 s).
 constexpr float LOCAL_COMMAND_MIN_PROBABILITY = 0.0f;
-constexpr unsigned long LOCAL_COMMAND_MAX_MS = 3500;
+constexpr unsigned long LOCAL_COMMAND_MAX_MS = 4500;
+// An utterance ends after 800 ms of quiet, so online a command heard longer
+// than this before the end was followed by more words and goes to the server.
+// This catches only some: the recognizer often reports "turn on the fan" in
+// "turn on the fan and the socket" late (measured 0.4-1 s before the end, a
+// lone command -0.1-0.4 s), which is why the server also checks every board
+// command (CommandCheck below).
+constexpr unsigned long COMMAND_TAIL_MAX_MS = 1000;
 // How long the end of an utterance waits for the board's command result.
 constexpr unsigned long COMMAND_RESULT_WAIT_MS = 400;
 // A command heard without an utterance (too quiet for listening) is carried
@@ -82,7 +100,7 @@ volatile bool serverReachable = false;  // set by both tasks
 // The ESP32 microphone listens from boot. Asleep, nothing is sent anywhere:
 // the on-board recognizer waits for the wake word. Awake, every utterance is
 // a question for the server until "go to sleep" or a minute of silence.
-// Offline, the wake word starts the on-board light commands instead.
+// Offline, the wake word starts the on-board device commands instead.
 // 'a' turns the wake word off: then every utterance is answered.
 bool wakeWordEnabled = true;
 bool assistantAwake = false;
@@ -118,7 +136,7 @@ void noteServerResult(int statusCode) {
   const bool reached = statusCode > 0;
   if (reached != serverReachable) {
     Serial.println(reached ? "Server reachable: questions are answered again."
-                           : "Server unreachable: offline, only light commands work.");
+                           : "Server unreachable: offline, only device commands work.");
   }
   serverReachable = reached;
 }
@@ -193,6 +211,7 @@ void networkTask(void*) {
     if (!backendReady()) {
       continue;
     }
+    runQueuedCommandCheck();
     const unsigned long now = millis();
     if (!testMessageSent) {
       if (testAttempted && now - lastTestAttempt < HTTP_RETRY_MS) {
@@ -233,9 +252,9 @@ void printHelp() {
                 WAKE_WORD_NAME);
   Serial.println("  d  send each recording to the PC as audio (use tools/listen_monitor.py)");
   Serial.println("  b  speaker test beep");
-  Serial.println("  c light <on|off|toggle>   c status   c polarity <low|high>");
+  Serial.println("  c <wall|roof|fan|socket> <on|off|toggle>   c all <on|off>   c status   c polarity <low|high>");
   Serial.println("  k  contact test: is the wire on GPIO15 connected to GND? (find NO/NC)");
-  Serial.println("  V<text>  treat text as recognized speech (e.g. Vturn on the light)");
+  Serial.println("  V<text>  treat text as recognized speech (e.g. Vturn on the fan and the socket)");
   Serial.println("  P<path>  play a reply WAV from the server (sent by tools/voice_client.py --esp)");
   Serial.println("  S  stop the reply that is playing");
   Serial.println("  T<0.4-0.99>  wake word threshold (lower wakes more easily; T0 = model default)");
@@ -299,7 +318,7 @@ void actOnReply(const TurnResult& result) {
   } else if (command == VoiceCommandResult::None && result.audioPath.length() > 0) {
     // The recognizer pauses until the first sound and then listens for the
     // wake word only, so "Alexa" can interrupt the reply but its words can't
-    // switch the light.
+    // switch anything.
     speechSetCommandListening(CommandListening::Off);
     speechPause();
     playReplyAudio(result.audioPath, stopRequested, speechResume);
@@ -455,17 +474,20 @@ void recordAndReport(RecordAction action) {
   free(pcm);
 }
 
+void switchHeard(const HeardCommand& heard) {
+  switchDevices(heard.onMask, heard.offMask);
+}
+
 // Carries out a command recognized on the board, without the server.
 void runBoardCommand(const HeardCommand& heard) {
   commandPending = false;
   speechSetCommandListening(CommandListening::Off);  // not its own "Light on."
   Serial.printf("Command heard on the board: %s (probability %.2f).\n",
-                speechCommandName(heard.command), heard.probability);
+                speechCommandName(heard).c_str(), heard.probability);
   switch (heard.command) {
-    case SpeechCommand::LightOn:
-    case SpeechCommand::LightOff:
+    case SpeechCommand::Switch:
       ledFlashCommand();
-      switchLight(heard.command == SpeechCommand::LightOn);
+      switchHeard(heard);
       lastQuestionAt = millis();
       break;
     case SpeechCommand::Sleep:
@@ -477,11 +499,120 @@ void runBoardCommand(const HeardCommand& heard) {
   listenFlush();
 }
 
-// Online, whether the utterance that just ended was a command the board
-// recognized and may carry out itself. Anything else goes to the server,
-// whose allow-list also handles questions, negations and other devices.
-bool takeBoardCommand(unsigned long durationMs, HeardCommand* heard) {
-  const unsigned long waitUntil = millis() + COMMAND_RESULT_WAIT_MS;
+// Online, every command the board carries out is also sent to the server in
+// the background (the network task), and the board corrects itself if the
+// transcript says more or something else: "turn on the fan and the socket"
+// heard on the board as "fan on" gets the socket switched about 5 s later; a
+// device the server heard the other way is flipped; "don't turn on the fan"
+// (a question or negation) gets the fan switched back. One check at a time.
+struct CommandCheck {
+  int16_t* pcm = nullptr;  // PSRAM copy of the utterance
+  size_t samples = 0;
+  uint8_t boardOn = 0;     // what the board switched on ...
+  uint8_t boardOff = 0;    // ... and off
+  uint8_t before = 0;      // relays that were on before that
+  uint32_t changes = 0;    // relaysChangeCount() right after it
+  int statusCode = 0;      // filled in by the network task
+  TurnResult result;
+};
+CommandCheck commandCheck;
+std::atomic<bool> checkQueued{false};  // main loop -> network task
+std::atomic<bool> checkDone{false};    // network task -> main loop
+
+void queueCommandCheck(const int16_t* pcm, size_t samples, const HeardCommand& heard,
+                       uint8_t before) {
+  if (checkQueued || checkDone) {
+    Serial.println("Server check skipped: one is still running.");
+    return;
+  }
+  int16_t* copy = static_cast<int16_t*>(ps_malloc(samples * sizeof(int16_t)));
+  if (copy == nullptr) {
+    return;
+  }
+  memcpy(copy, pcm, samples * sizeof(int16_t));
+  commandCheck = CommandCheck();
+  commandCheck.pcm = copy;
+  commandCheck.samples = samples;
+  commandCheck.boardOn = heard.onMask;
+  commandCheck.boardOff = heard.offMask;
+  commandCheck.before = before;
+  commandCheck.changes = relaysChangeCount();
+  checkQueued = true;
+}
+
+// Runs in the network task.
+void runQueuedCommandCheck() {
+  if (!checkQueued) {
+    return;
+  }
+  commandCheck.statusCode =
+      postAssistantTurn(commandCheck.pcm, commandCheck.samples * sizeof(int16_t),
+                        &commandCheck.result, WakeWord::Optional);
+  noteServerResult(commandCheck.statusCode);
+  checkQueued = false;
+  checkDone = true;
+}
+
+void applyServerCorrection(uint8_t onMask, uint8_t offMask, const char* why) {
+  Serial.printf("Server check: %s.\n", why);
+  speechSetCommandListening(CommandListening::Off);  // not its own "Fan on."
+  ledFlashCommand();
+  switchDevices(onMask, offMask);
+  listenFlush();
+}
+
+// Runs in the main loop once the network task is done.
+void finishCommandCheck() {
+  if (!checkDone) {
+    return;
+  }
+  const CommandCheck& c = commandCheck;
+  free(c.pcm);
+  checkDone = false;
+  if (c.statusCode != 200) {
+    Serial.printf("Server check failed (%d): keeping the board's command.\n", c.statusCode);
+    return;
+  }
+  const String& text = c.result.recognizedText;
+  if (relaysChangeCount() != c.changes) {
+    Serial.printf("Server check (\"%s\") ignored: the relays were switched again since.\n",
+                  text.c_str());
+    return;
+  }
+  const uint8_t touched = c.boardOn | c.boardOff;
+  const CommandPlan plan = planVoiceCommand(text);
+  if (plan.kind == CommandPlan::Switch) {
+    // Only adds to or flips what the board did: what the server didn't
+    // mention stays (the recording can miss the start of a sentence the
+    // board heard, and the board never switched a wrong device in tests).
+    const uint8_t addOn = plan.onMask & ~c.boardOn;
+    const uint8_t addOff = plan.offMask & ~c.boardOff;
+    if (addOn == 0 && addOff == 0) {
+      Serial.printf("Server check: \"%s\" agrees.\n", text.c_str());
+      return;
+    }
+    char why[160];
+    snprintf(why, sizeof(why), "the server heard \"%s\", correcting", text.c_str());
+    applyServerCorrection(addOn, addOff, why);
+    return;
+  }
+  if (plan.rejected) {
+    char why[160];
+    snprintf(why, sizeof(why), "the server heard \"%s\", not a command: undoing", text.c_str());
+    applyServerCorrection(touched & c.before, touched & ~c.before, why);
+    return;
+  }
+  Serial.printf("Server check: no command in \"%s\"; keeping the board's command.\n", text.c_str());
+}
+
+// Whether the utterance that just ended was a command the board recognized
+// and may carry out itself. Online, anything else goes to the server, whose
+// allow-list also handles questions, negations, combinations and other
+// devices; offline, short phrases count too (and the board can't tell a
+// combination: it carries out the part it heard and says so).
+BoardDecision takeBoardCommand(unsigned long durationMs, HeardCommand* heard, bool online) {
+  const unsigned long endedAt = millis();
+  const unsigned long waitUntil = endedAt + COMMAND_RESULT_WAIT_MS;
   while (!commandPending && millis() < waitUntil) {
     HeardCommand late;
     if (speechTakeCommand(&late)) {
@@ -492,28 +623,33 @@ bool takeBoardCommand(unsigned long durationMs, HeardCommand* heard) {
     }
   }
   if (!commandPending) {
-    return false;
+    return BoardDecision::None;
   }
   commandPending = false;
   *heard = pendingCommand;
   // Heard during this utterance (it ended at most a second ago).
   if (millis() - heard->heardAt > durationMs + COMMAND_RESULT_WAIT_MS + 1000) {
-    return false;
+    return BoardDecision::None;
   }
+  const long tailMs = static_cast<long>(endedAt - heard->heardAt);
   const char* reason = nullptr;
-  if (heard->bare) {
+  if (online && tailMs > static_cast<long>(COMMAND_TAIL_MAX_MS)) {
+    reason = "more was said after it";
+  } else if (online && heard->bare) {
     reason = "a short phrase, which questions also match";
   } else if (heard->probability < LOCAL_COMMAND_MIN_PROBABILITY) {
     reason = "not sure enough";
-  } else if (durationMs > LOCAL_COMMAND_MAX_MS) {
+  } else if (online && durationMs > LOCAL_COMMAND_MAX_MS) {
     reason = "said within a longer sentence";
   }
-  if (reason != nullptr) {
-    Serial.printf("Board heard \"%s\" (%.2f) but %s: asking the server.\n",
-                  speechCommandName(heard->command), heard->probability, reason);
-    return false;
+  if (reason == nullptr) {
+    Serial.printf("Board heard \"%s\" (%.2f), %ld ms before the end of the utterance.\n",
+                  speechCommandName(*heard).c_str(), heard->probability, tailMs);
+    return BoardDecision::Run;
   }
-  return true;
+  Serial.printf("Board heard \"%s\" (%.2f) but %s: asking the server.\n",
+                speechCommandName(*heard).c_str(), heard->probability, reason);
+  return BoardDecision::AskServer;
 }
 
 void handleUtterance(const int16_t* pcm, size_t sampleCount) {
@@ -526,17 +662,26 @@ void handleUtterance(const int16_t* pcm, size_t sampleCount) {
   verifyNextWake = false;
   if (speechReady() && wakeWordEnabled) {
     if (awaitingOfflineCommand) {
-      return;  // the on-board recognizer is handling it
+      HeardCommand heard;
+      if (takeBoardCommand(durationMs, &heard, false) == BoardDecision::Run) {
+        onOfflineCommand(heard);
+      }
+      return;  // otherwise ("Alexa" on its own) the command window goes on
     }
     if (!assistantAwake) {
       Serial.printf("Heard %.1f s of speech while asleep: not sent.\n", durationMs / 1000.0f);
       return;
     }
   }
-  if (speechReady() && serverOnline()) {
+  if (speechReady()) {
+    const bool online = serverOnline();
     HeardCommand heard;
-    if (takeBoardCommand(durationMs, &heard)) {
+    if (takeBoardCommand(durationMs, &heard, online) == BoardDecision::Run) {
+      const uint8_t before = relaysOnMask();
       runBoardCommand(heard);
+      if (online && heard.command == SpeechCommand::Switch) {
+        queueCommandCheck(pcm, sampleCount, heard, before);
+      }
       return;
     }
   }
@@ -567,13 +712,13 @@ void onWakeWord() {
     return;
   }
   if (awaitingOfflineCommand || (!serverOnline() && !assistantAwake)) {
-    // The recognizer is already listening for a light command after it.
+    // The recognizer is already listening for a device command after it.
     if (!awaitingOfflineCommand) {
       offlineCommandSince = millis();
     }
     awaitingOfflineCommand = true;
     ledSetMode(LedMode::Awake);
-    Serial.println("Wake word heard. Offline: say a light command (\"turn on the light\").");
+    Serial.println("Wake word heard. Offline: say a device command (\"turn on the fan\").");
     return;
   }
   Serial.println("Wake word heard.");
@@ -591,13 +736,13 @@ void finishOfflineCommand() {
   listenFlush();
 }
 
-void onOfflineCommand(SpeechCommand command) {
-  switch (command) {
-    case SpeechCommand::LightOn:
-    case SpeechCommand::LightOff:
-      Serial.println("Offline command heard on the board.");
+void onOfflineCommand(const HeardCommand& heard) {
+  switch (heard.command) {
+    case SpeechCommand::Switch:
+      Serial.printf("Offline command heard on the board: %s (probability %.2f).\n",
+                    speechCommandName(heard).c_str(), heard.probability);
       ledFlashCommand();
-      switchLight(command == SpeechCommand::LightOn);
+      switchHeard(heard);
       break;
     case SpeechCommand::Sleep:
       Serial.println("Going to sleep (you asked).");
@@ -616,16 +761,11 @@ void updateCommandListening() {
   speechSetCommandListening(always ? CommandListening::Continuous : CommandListening::AfterWake);
 }
 
+// Decided when the utterance ends (takeBoardCommand): the recognizer may
+// report a command before the sentence is over.
 void onCommandHeard(const HeardCommand& heard) {
-  if (awaitingOfflineCommand) {
-    onOfflineCommand(heard.command);  // offline, bare phrases count too
-  } else if (!serverOnline()) {
-    runBoardCommand(heard);
-  } else {
-    // Online: decided when the utterance ends (takeBoardCommand).
-    pendingCommand = heard;
-    commandPending = true;
-  }
+  pendingCommand = heard;
+  commandPending = true;
 }
 
 void handleSpeechEvents() {
@@ -643,18 +783,23 @@ void handleSpeechEvents() {
   const bool timedOut = speechTakeTimeout();
   if (awaitingOfflineCommand &&
       (timedOut || millis() - offlineCommandSince >= OFFLINE_COMMAND_MAX_MS)) {
-    Serial.println("No light command heard. Offline, questions can't be answered.");
+    Serial.println("No device command heard. Offline, questions can't be answered.");
     playPrompt(Prompt::Offline);
     finishOfflineCommand();
   }
-  // A full command phrase heard without an utterance (too quiet for
-  // listening to record it) is still carried out.
+  // A command heard without an utterance (too quiet for listening to record
+  // it, or listening off) is still carried out: online only full phrases.
   if (commandPending && !listenCapturing() &&
       millis() - pendingCommand.heardAt >= LONE_COMMAND_DELAY_MS) {
-    if (!pendingCommand.bare && pendingCommand.probability >= LOCAL_COMMAND_MIN_PROBABILITY) {
+    commandPending = false;
+    if (pendingCommand.probability < LOCAL_COMMAND_MIN_PROBABILITY) {
+      return;
+    }
+    if (awaitingOfflineCommand) {
+      onOfflineCommand(pendingCommand);
+    } else if (!pendingCommand.bare || !serverOnline()) {
       runBoardCommand(pendingCommand);
     }
-    commandPending = false;
   }
 }
 
@@ -774,7 +919,7 @@ void handleSerialCommands() {
         Serial.printf("On-board speech %s. Wake threshold %.2f%s. Last command: %s",
                       speechReady() ? "running" : "off", speechWakeThreshold(),
                       speechWakeThreshold() <= 0.0f ? " (model default)" : "",
-                      speechCommandName(last.command));
+                      speechCommandName(last).c_str());
         if (last.command != SpeechCommand::None) {
           Serial.printf(" (%s phrase, probability %.2f, %lu s ago)", last.bare ? "short" : "full",
                         last.probability, (millis() - last.heardAt) / 1000);
@@ -868,6 +1013,7 @@ void loop() {
     }
   }
 
+  finishCommandCheck();  // not mid-sentence (returned above while capturing)
   maintainNetwork();
 
   if (!streamingAudio) {
