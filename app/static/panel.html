@@ -2,175 +2,557 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
 <meta name="robots" content="noindex, nofollow">
+<meta name="theme-color" content="#0b0d12" media="(prefers-color-scheme: dark)">
+<meta name="theme-color" content="#eef1f6" media="(prefers-color-scheme: light)">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Room">
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='9' fill='%236d8bff'/%3E%3Cpath d='M9 16l7-6 7 6v7H9z' fill='none' stroke='white' stroke-width='2.4' stroke-linejoin='round'/%3E%3C/svg%3E">
 <title>Room Assistant</title>
 <style>
   :root {
-    color-scheme: light dark;
-    --bg: #f4f5f7;
-    --card: #ffffff;
-    --text: #17191c;
-    --muted: #61666d;
-    --line: #e1e4e8;
-    --accent: #1f6feb;
-    --on: #1a7f37;
-    --on-bg: #e6f4ea;
-    --off-bg: #f1f2f4;
-    --warn-bg: #fff4e5;
-    --warn: #8a4b00;
-    --danger: #b42318;
-    --radius: 14px;
+    color-scheme: dark light;
+    --bg: #0b0d12;
+    --bg-glow-1: rgba(109, 139, 255, .16);
+    --bg-glow-2: rgba(52, 211, 153, .08);
+    --card: rgba(255, 255, 255, .045);
+    --card-solid: #151922;
+    --line: rgba(255, 255, 255, .08);
+    --text: #eef1f6;
+    --muted: #8b93a3;
+    --soft: rgba(255, 255, 255, .06);
+    --accent: #6d8bff;
+    --ok: #34d399;
+    --danger: #f87171;
+    --amber: #f6b53f;
+    --sky: #38bdf8;
+    --mint: #34d399;
+    --on-ink: #10131a;
+    --shadow: 0 10px 30px rgba(0, 0, 0, .35);
+    --radius: 20px;
+    --spring: cubic-bezier(.2, .9, .25, 1.15);
+    --ease: cubic-bezier(.2, .8, .2, 1);
   }
-  @media (prefers-color-scheme: dark) {
+  @media (prefers-color-scheme: light) {
     :root {
-      --bg: #0f1115;
-      --card: #181b21;
-      --text: #e8eaed;
-      --muted: #9aa0a6;
-      --line: #2a2f37;
-      --accent: #4c8dff;
-      --on: #4ac26b;
-      --on-bg: #16301f;
-      --off-bg: #20242b;
-      --warn-bg: #33270f;
-      --warn: #f0b45a;
-      --danger: #ff7b72;
+      --bg: #eef1f6;
+      --bg-glow-1: rgba(109, 139, 255, .18);
+      --bg-glow-2: rgba(52, 211, 153, .10);
+      --card: rgba(255, 255, 255, .78);
+      --card-solid: #ffffff;
+      --line: rgba(16, 24, 40, .08);
+      --text: #121620;
+      --muted: #5d6576;
+      --soft: rgba(16, 24, 40, .05);
+      --accent: #4f6ef7;
+      --ok: #12a46f;
+      --danger: #dc2626;
+      --amber: #e59b10;
+      --sky: #0ea5e9;
+      --mint: #10b981;
+      --on-ink: #ffffff;
+      --shadow: 0 10px 30px rgba(16, 24, 40, .08);
     }
   }
+
   * { box-sizing: border-box; }
+  html { -webkit-text-size-adjust: 100%; }
   body {
     margin: 0;
-    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
-    background: var(--bg);
+    min-height: 100vh;
+    min-height: 100dvh;
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, "Helvetica Neue", sans-serif;
     color: var(--text);
+    background:
+      radial-gradient(900px 500px at 10% -10%, var(--bg-glow-1), transparent 60%),
+      radial-gradient(700px 500px at 110% 10%, var(--bg-glow-2), transparent 60%),
+      var(--bg);
+    background-attachment: fixed;
     -webkit-font-smoothing: antialiased;
+    -webkit-tap-highlight-color: transparent;
   }
-  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
-  header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
-  h1 { font-size: 1.25rem; margin: 0; flex: 1; }
-  h2 { font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
-       color: var(--muted); margin: 24px 0 10px; }
-  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
-          font-size: .85rem; font-weight: 600; background: var(--off-bg); color: var(--muted); }
-  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
-  .pill.online { background: var(--on-bg); color: var(--on); }
-  .link { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 4px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
-  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px 16px; }
-  .fact span { display: block; font-size: .8rem; color: var(--muted); }
-  .fact b { font-weight: 600; font-variant-numeric: tabular-nums; }
-  .banner { margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: var(--warn-bg);
-            color: var(--warn); font-size: .92rem; }
-  .devices { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
-  .device { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-height: 112px;
-            text-align: left; font: inherit; color: inherit; cursor: pointer; border-radius: var(--radius);
-            border: 1px solid var(--line); background: var(--card); padding: 14px;
-            transition: background-color .15s, border-color .15s, transform .1s; }
-  .device:active { transform: scale(.97); }
-  .device:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
-  .device svg { width: 26px; height: 26px; color: var(--muted); }
-  .device .name { font-weight: 600; }
-  .device .state { font-size: .88rem; color: var(--muted); }
-  .device[aria-checked="true"] { background: var(--on-bg); border-color: transparent; }
-  .device[aria-checked="true"] svg, .device[aria-checked="true"] .state { color: var(--on); }
-  .device.waiting .state::after { content: " …"; }
-  .row { display: flex; gap: 10px; margin-top: 10px; }
-  .btn { flex: 1; font: inherit; font-weight: 600; padding: 11px 14px; border-radius: 10px; cursor: pointer;
-         border: 1px solid var(--line); background: var(--card); color: var(--text); }
-  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
-  .btn:disabled { opacity: .55; cursor: default; }
-  .volume { display: flex; align-items: center; gap: 14px; }
-  .volume input { flex: 1; accent-color: var(--accent); height: 28px; }
-  .volume output { min-width: 3.2em; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
-  .hint { font-size: .85rem; color: var(--muted); margin: 8px 0 0; }
-  .error { color: var(--danger); font-size: .9rem; min-height: 1.3em; margin: 8px 0 0; }
-  form { display: grid; gap: 10px; }
-  label { font-weight: 600; font-size: .9rem; }
-  input[type=password] { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line);
-                         background: var(--bg); color: var(--text); }
-  code { font-size: .85rem; background: var(--off-bg); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
+  main {
+    max-width: 980px;
+    margin: 0 auto;
+    padding: max(16px, env(safe-area-inset-top)) max(16px, env(safe-area-inset-right))
+             calc(32px + env(safe-area-inset-bottom)) max(16px, env(safe-area-inset-left));
+  }
+  svg { display: block; }
+  button { font: inherit; color: inherit; }
   [hidden] { display: none !important; }
-  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+
+  /* Header */
+  header { display: flex; align-items: center; gap: 12px; padding: 6px 0 18px; }
+  .logo {
+    width: 40px; height: 40px; border-radius: 12px; display: grid; place-items: center; flex: none;
+    background: linear-gradient(135deg, var(--accent), #8f6bff);
+    box-shadow: 0 6px 18px rgba(109, 139, 255, .35);
+  }
+  .logo svg { width: 22px; height: 22px; color: #fff; }
+  .title { flex: 1; min-width: 0; }
+  h1 { font-size: 1.15rem; line-height: 1.2; margin: 0; letter-spacing: -.01em; }
+  .subtitle { font-size: .82rem; color: var(--muted); }
+  .icon-btn {
+    display: inline-flex; align-items: center; gap: 6px; padding: 8px 12px; min-height: 40px;
+    border-radius: 12px; border: 1px solid var(--line); background: var(--card); cursor: pointer;
+    font-size: .88rem; color: var(--muted); transition: color .2s, background-color .2s, transform .2s var(--spring);
+  }
+  .icon-btn:hover { color: var(--text); }
+  .icon-btn:active { transform: scale(.95); }
+  .icon-btn svg { width: 18px; height: 18px; }
+
+  /* Cards and sections */
+  .card {
+    position: relative; background: var(--card); border: 1px solid var(--line); border-radius: var(--radius);
+    padding: 18px; box-shadow: var(--shadow);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+  }
+  .section-head { display: flex; align-items: baseline; justify-content: space-between; margin: 26px 2px 12px; }
+  h2 { font-size: .78rem; font-weight: 650; text-transform: uppercase; letter-spacing: .08em; color: var(--muted); margin: 0; }
+  .count { font-size: .85rem; color: var(--muted); font-variant-numeric: tabular-nums; }
+  .count b { color: var(--text); }
+
+  /* Entrance */
+  .reveal { animation: rise .55s var(--ease) both; animation-delay: calc(var(--i, 0) * 60ms); }
+  @keyframes rise { from { opacity: 0; transform: translateY(14px) scale(.985); } to { opacity: 1; transform: none; } }
+  @keyframes spin { to { transform: rotate(360deg); } }
+  @keyframes pulse-ring { 0% { transform: scale(1); opacity: .55; } 100% { transform: scale(2.6); opacity: 0; } }
+  @keyframes shake { 10%, 90% { transform: translateX(-1px); } 20%, 80% { transform: translateX(3px); }
+                     30%, 50%, 70% { transform: translateX(-6px); } 40%, 60% { transform: translateX(6px); } }
+  @keyframes zap { 0%, 100% { opacity: 1; } 50% { opacity: .45; } }
+
+  /* Status */
+  .status-top { display: flex; align-items: center; gap: 14px; }
+  .dot { position: relative; width: 14px; height: 14px; border-radius: 50%; background: var(--muted); flex: none;
+         transition: background-color .3s; }
+  .dot::after { content: ""; position: absolute; inset: 0; border-radius: 50%; background: inherit; opacity: 0; }
+  .online .dot { background: var(--ok); }
+  .online .dot::after { animation: pulse-ring 2s var(--ease) infinite; }
+  .offline .dot { background: var(--danger); }
+  .status-text { flex: 1; min-width: 0; }
+  .status-text b { display: block; font-size: 1.12rem; letter-spacing: -.01em; }
+  .status-text span { font-size: .88rem; color: var(--muted); }
+  .wifi { display: flex; align-items: center; gap: 8px; text-align: right; font-size: .82rem; color: var(--muted); }
+  .wifi svg { width: 26px; height: 26px; }
+  .wifi .bar { stroke: var(--soft); transition: stroke .3s; }
+  .wifi[data-level="1"] .b1, .wifi[data-level="2"] .b1, .wifi[data-level="2"] .b2,
+  .wifi[data-level="3"] .bar { stroke: var(--ok); }
+  .wifi[data-level="1"] .b1 { stroke: var(--amber); }
+  .wifi .wifi-dot { fill: var(--muted); }
+  .wifi[data-level="1"] .wifi-dot, .wifi[data-level="2"] .wifi-dot, .wifi[data-level="3"] .wifi-dot { fill: var(--ok); }
+  .wifi[data-level="1"] .wifi-dot { fill: var(--amber); }
+  .facts { display: grid; grid-template-columns: repeat(3, 1fr); gap: 10px; margin-top: 16px; }
+  .fact { display: flex; align-items: center; gap: 10px; padding: 10px 12px; border-radius: 14px; background: var(--soft); min-width: 0; }
+  .fact svg { width: 20px; height: 20px; color: var(--muted); flex: none; }
+  .fact div { min-width: 0; }
+  .fact span { display: block; font-size: .72rem; color: var(--muted); text-transform: uppercase; letter-spacing: .05em; }
+  .fact b { display: block; font-weight: 600; font-size: .92rem; font-variant-numeric: tabular-nums;
+            white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+  .banner {
+    display: flex; gap: 10px; align-items: flex-start; margin-top: 14px; padding: 12px 14px; border-radius: 14px;
+    background: color-mix(in srgb, var(--amber) 14%, transparent); color: var(--text); font-size: .9rem;
+    animation: rise .4s var(--ease) both;
+  }
+  .banner svg { width: 20px; height: 20px; color: var(--amber); flex: none; margin-top: 1px; }
+
+  /* Devices */
+  .devices { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  .device {
+    --tone: var(--accent);
+    position: relative; overflow: hidden; isolation: isolate;
+    display: flex; flex-direction: column; align-items: flex-start; gap: 4px; min-height: 150px; padding: 16px;
+    text-align: left; cursor: pointer; border-radius: var(--radius);
+    border: 1px solid var(--line); background: var(--card); box-shadow: var(--shadow);
+    -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    transition: transform .35s var(--spring), border-color .35s, background-color .35s, box-shadow .35s;
+    touch-action: manipulation; -webkit-user-select: none; user-select: none;
+  }
+  .device[data-kind="light"] { --tone: var(--amber); }
+  .device[data-kind="fan"] { --tone: var(--sky); }
+  .device[data-kind="socket"] { --tone: var(--mint); }
+  .device:hover { border-color: color-mix(in srgb, var(--tone) 35%, var(--line)); }
+  .device:active { transform: scale(.96); }
+  .device:focus-visible, .btn:focus-visible, .icon-btn:focus-visible, input:focus-visible, .eye:focus-visible {
+    outline: 2px solid var(--accent); outline-offset: 3px;
+  }
+  .glow {
+    position: absolute; inset: -40% -40% auto auto; width: 120%; aspect-ratio: 1; z-index: -1; pointer-events: none;
+    background: radial-gradient(closest-side, color-mix(in srgb, var(--tone) 38%, transparent), transparent);
+    opacity: 0; transform: scale(.6); transition: opacity .5s var(--ease), transform .6s var(--ease);
+  }
+  .device-top { display: flex; width: 100%; align-items: flex-start; justify-content: space-between; margin-bottom: auto; }
+  .badge {
+    position: relative; width: 48px; height: 48px; border-radius: 16px; display: grid; place-items: center;
+    background: var(--soft); color: var(--muted);
+    transition: background-color .35s, color .35s, box-shadow .45s, transform .45s var(--spring);
+  }
+  .badge svg { width: 26px; height: 26px; overflow: visible; }
+  .badge::after {
+    content: ""; position: absolute; inset: -6px; border-radius: 50%;
+    border: 2px solid color-mix(in srgb, var(--tone) 22%, transparent); border-top-color: var(--tone);
+    opacity: 0; transition: opacity .2s;
+  }
+  .toggle {
+    position: relative; width: 42px; height: 26px; border-radius: 999px; background: var(--soft);
+    border: 1px solid var(--line); transition: background-color .35s, border-color .35s; flex: none;
+  }
+  .knob {
+    position: absolute; top: 2px; left: 2px; width: 20px; height: 20px; border-radius: 50%;
+    background: #fff; box-shadow: 0 1px 4px rgba(0, 0, 0, .3); transition: transform .4s var(--spring);
+  }
+  .device .name { font-weight: 650; font-size: 1rem; margin-top: 16px; letter-spacing: -.01em; }
+  .device .state { font-size: .86rem; color: var(--muted); transition: color .3s; }
+
+  .device[aria-checked="true"] {
+    border-color: color-mix(in srgb, var(--tone) 45%, transparent);
+    background: color-mix(in srgb, var(--tone) 10%, var(--card));
+  }
+  .device[aria-checked="true"] .glow { opacity: 1; transform: none; }
+  .device[aria-checked="true"] .badge {
+    background: var(--tone); color: var(--on-ink); transform: scale(1.04);
+    box-shadow: 0 0 0 6px color-mix(in srgb, var(--tone) 16%, transparent),
+                0 8px 26px color-mix(in srgb, var(--tone) 55%, transparent);
+  }
+  .device[aria-checked="true"] .toggle { background: var(--tone); border-color: transparent; }
+  .device[aria-checked="true"] .knob { transform: translateX(16px); }
+  .device[aria-checked="true"] .state { color: color-mix(in srgb, var(--tone) 80%, var(--text)); }
+  .device.waiting .badge::after { opacity: 1; animation: spin .9s linear infinite; }
+  .device.waiting .state::after { content: "…"; }
+
+  /* Icon details */
+  .bulb-fill { fill: currentColor; fill-opacity: 0; transition: fill-opacity .4s; }
+  .device[aria-checked="true"] .bulb-fill { fill-opacity: .28; }
+  .rays { opacity: 0; transform: scale(.7); transform-origin: 12px 10px; transition: opacity .4s, transform .5s var(--spring); }
+  .device[aria-checked="true"] .rays { opacity: 1; transform: none; }
+  .blades { transform-origin: 12px 12px; animation: spin 1s linear infinite; animation-play-state: paused; }
+  .device[aria-checked="true"] .blades { animation-play-state: running; }
+  .bolt { opacity: 0; transition: opacity .3s; }
+  .device[aria-checked="true"] .bolt { opacity: 1; animation: zap 1.6s ease-in-out infinite; }
+
+  /* Buttons */
+  .row { display: grid; grid-template-columns: 1fr 1fr; gap: 12px; margin-top: 12px; }
+  .btn {
+    display: inline-flex; align-items: center; justify-content: center; gap: 8px; min-height: 48px; padding: 12px 16px;
+    border-radius: 16px; border: 1px solid var(--line); background: var(--card); cursor: pointer; font-weight: 600;
+    box-shadow: var(--shadow); -webkit-backdrop-filter: blur(14px); backdrop-filter: blur(14px);
+    transition: transform .3s var(--spring), background-color .2s, border-color .2s, opacity .2s;
+  }
+  .btn svg { width: 18px; height: 18px; }
+  .btn:hover { border-color: color-mix(in srgb, var(--accent) 40%, var(--line)); }
+  .btn:active { transform: scale(.96); }
+  .btn:disabled { opacity: .55; cursor: default; transform: none; }
+  .btn.primary { background: linear-gradient(135deg, var(--accent), #8f6bff); color: #fff; border-color: transparent;
+                 box-shadow: 0 8px 22px rgba(109, 139, 255, .35); }
+  .btn.on svg { color: var(--amber); }
+  .btn .spinner { width: 18px; height: 18px; border-radius: 50%; border: 2px solid rgba(255, 255, 255, .35);
+                  border-top-color: #fff; animation: spin .7s linear infinite; }
+  .error { color: var(--danger); font-size: .9rem; margin: 10px 2px 0; animation: rise .3s var(--ease) both; }
+  .error:empty { margin: 0; }
+
+  /* Volume */
+  .volume-head { display: flex; align-items: center; gap: 14px; }
+  .volume-head .badge { background: color-mix(in srgb, var(--accent) 16%, transparent); color: var(--accent); }
+  .volume-head .badge svg { width: 24px; height: 24px; }
+  .volume-text { flex: 1; min-width: 0; }
+  .volume-text b { display: block; }
+  .volume-text span { font-size: .84rem; color: var(--muted); transition: color .3s; }
+  .loud .volume-text span { color: var(--amber); }
+  #volume-value { font-size: 1.6rem; font-weight: 700; letter-spacing: -.02em; font-variant-numeric: tabular-nums;
+                  min-width: 3.2ch; text-align: right; transition: color .3s; }
+  .loud #volume-value { color: var(--amber); }
+  .wave, .mute { transition: opacity .25s; }
+  .range-wrap { position: relative; margin: 22px 0 4px; }
+  input[type=range] {
+    --fill: 50%;
+    -webkit-appearance: none; appearance: none; width: 100%; height: 36px; margin: 0; background: transparent; cursor: pointer;
+  }
+  input[type=range]::-webkit-slider-runnable-track {
+    height: 10px; border-radius: 999px;
+    background: linear-gradient(90deg, var(--accent), #8f6bff) 0 / var(--fill) 100% no-repeat, var(--soft);
+  }
+  input[type=range]::-moz-range-track { height: 10px; border-radius: 999px; background: var(--soft); }
+  input[type=range]::-moz-range-progress { height: 10px; border-radius: 999px; background: linear-gradient(90deg, var(--accent), #8f6bff); }
+  input[type=range]::-webkit-slider-thumb {
+    -webkit-appearance: none; width: 28px; height: 28px; margin-top: -9px; border-radius: 50%;
+    background: #fff; border: 0; box-shadow: 0 2px 10px rgba(0, 0, 0, .35), 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent);
+    transition: transform .25s var(--spring);
+  }
+  input[type=range]::-moz-range-thumb {
+    width: 28px; height: 28px; border-radius: 50%; background: #fff; border: 0;
+    box-shadow: 0 2px 10px rgba(0, 0, 0, .35), 0 0 0 6px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  input[type=range]:active::-webkit-slider-thumb { transform: scale(1.15); }
+  .scale { position: relative; display: flex; justify-content: space-between; font-size: .75rem; color: var(--muted);
+           font-variant-numeric: tabular-nums; padding: 0 2px; }
+  .scale .mark { position: absolute; left: 50%; transform: translateX(-50%); display: flex; flex-direction: column;
+                 align-items: center; gap: 2px; white-space: nowrap; }
+  .scale .mark::before { content: ""; width: 2px; height: 8px; border-radius: 2px; background: var(--muted); opacity: .6; margin-top: -6px; }
+
+  /* Login and setup */
+  .center { min-height: calc(100dvh - 140px); display: grid; place-items: center; }
+  .auth { width: 100%; max-width: 400px; text-align: center; padding: 28px 22px; }
+  .auth .badge { margin: 0 auto 14px; width: 60px; height: 60px; border-radius: 20px;
+                 background: linear-gradient(135deg, var(--accent), #8f6bff); color: #fff;
+                 box-shadow: 0 10px 28px rgba(109, 139, 255, .4); }
+  .auth .badge svg { width: 28px; height: 28px; }
+  .auth h2 { font-size: 1.3rem; text-transform: none; letter-spacing: -.01em; color: var(--text); margin: 0 0 4px; }
+  .auth p.lead { color: var(--muted); margin: 0 0 20px; font-size: .92rem; }
+  form { display: grid; gap: 12px; text-align: left; }
+  .field { position: relative; }
+  input[type=password], input[type=text] {
+    width: 100%; font: inherit; padding: 14px 48px 14px 14px; min-height: 50px; border-radius: 14px;
+    border: 1px solid var(--line); background: var(--soft); color: var(--text); transition: border-color .2s, box-shadow .2s;
+  }
+  input[type=password]:focus, input[type=text]:focus {
+    outline: none; border-color: var(--accent); box-shadow: 0 0 0 4px color-mix(in srgb, var(--accent) 22%, transparent);
+  }
+  .eye { position: absolute; right: 6px; top: 50%; transform: translateY(-50%); width: 40px; height: 40px;
+         border: 0; border-radius: 10px; background: none; color: var(--muted); cursor: pointer; display: grid; place-items: center; }
+  .eye svg { width: 20px; height: 20px; }
+  .shake { animation: shake .45s ease both; }
+  .steps { text-align: left; margin: 0; padding: 0; list-style: none; display: grid; gap: 10px; counter-reset: step; }
+  .steps li { display: flex; gap: 12px; align-items: flex-start; font-size: .92rem; }
+  .steps li::before { counter-increment: step; content: counter(step); flex: none; width: 26px; height: 26px; border-radius: 50%;
+                      display: grid; place-items: center; font-size: .8rem; font-weight: 700;
+                      background: color-mix(in srgb, var(--accent) 18%, transparent); color: var(--accent); }
+  .steps li > div { min-width: 0; flex: 1; }
+  code { display: block; margin-top: 4px; font: .8rem/1.4 ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+         background: var(--soft); padding: 7px 9px; border-radius: 8px; white-space: nowrap; overflow-x: auto; }
+
+  /* Loading */
+  .loader { display: grid; justify-items: center; gap: 14px; color: var(--muted); font-size: .92rem; }
+  .loader::before { content: ""; width: 34px; height: 34px; border-radius: 50%; border: 3px solid var(--soft);
+                    border-top-color: var(--accent); animation: spin .8s linear infinite; }
+
+  /* Toast */
+  .toast {
+    position: fixed; left: 50%; bottom: calc(18px + env(safe-area-inset-bottom)); z-index: 10;
+    display: flex; align-items: center; gap: 10px; max-width: calc(100% - 32px); padding: 12px 16px;
+    border-radius: 16px; background: var(--card-solid); border: 1px solid var(--line); box-shadow: 0 14px 40px rgba(0, 0, 0, .35);
+    font-size: .9rem; transform: translate(-50%, 140%); opacity: 0; pointer-events: none;
+    transition: transform .45s var(--spring), opacity .3s;
+  }
+  .toast.show { transform: translate(-50%, 0); opacity: 1; }
+  .toast svg { width: 18px; height: 18px; color: var(--ok); flex: none; }
+  .toast.warn svg { color: var(--amber); }
+
+  /* Layout */
+  @media (min-width: 760px) {
+    main { padding-top: max(28px, env(safe-area-inset-top)); }
+    .devices { grid-template-columns: repeat(4, minmax(0, 1fr)); }
+    .device { min-height: 170px; }
+    .row { max-width: 420px; }
+  }
+  @media (max-width: 420px) {
+    .facts { grid-template-columns: 1fr 1fr; }
+    .facts .fact:last-child { grid-column: span 2; }
+    .wifi .wifi-label { display: none; }
+    .icon-btn .label { display: none; }
+  }
+  @media (max-width: 340px) {
+    .device { padding: 14px; min-height: 140px; }
+    .badge { width: 42px; height: 42px; border-radius: 14px; }
+  }
+  @media (prefers-reduced-motion: reduce) {
+    *, *::before, *::after { animation-duration: .01ms !important; animation-iteration-count: 1 !important;
+                             transition-duration: .01ms !important; }
+    .device[aria-checked="true"] .blades { animation: none; }
+  }
 </style>
 </head>
 <body>
 <main>
   <header>
-    <h1>Room Assistant</h1>
-    <span id="pill" class="pill" hidden>Offline</span>
-    <button id="logout" class="link" type="button" hidden>Log out</button>
+    <div class="logo" aria-hidden="true">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+        <path d="M4 11.5 12 5l8 6.5V20H4z"/><path d="M10 20v-5h4v5"/>
+      </svg>
+    </div>
+    <div class="title">
+      <h1>Room Assistant</h1>
+      <div class="subtitle">Your room, from anywhere</div>
+    </div>
+    <button id="logout" class="icon-btn" type="button" hidden aria-label="Log out">
+      <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+        <path d="M15 4h3a2 2 0 0 1 2 2v12a2 2 0 0 1-2 2h-3M10 17l5-5-5-5M15 12H4"/>
+      </svg>
+      <span class="label">Log out</span>
+    </button>
   </header>
 
-  <section id="login-view" hidden>
-    <div class="card">
+  <section id="loading-view" class="center">
+    <div class="loader">Connecting…</div>
+  </section>
+
+  <section id="login-view" class="center" hidden>
+    <div class="card auth reveal">
+      <div class="badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <rect x="5" y="11" width="14" height="10" rx="2.5"/><path d="M8 11V8a4 4 0 0 1 8 0v3"/>
+        </svg>
+      </div>
+      <h2>Welcome back</h2>
+      <p class="lead">Enter the panel password to control your room.</p>
       <form id="login-form">
-        <label for="password">Password</label>
-        <input id="password" type="password" autocomplete="current-password" required>
-        <button class="btn primary" type="submit">Log in</button>
+        <div class="field">
+          <input id="password" type="password" autocomplete="current-password" required
+                 placeholder="Password" aria-label="Password">
+          <button id="eye" class="eye" type="button" aria-label="Show password" aria-pressed="false">
+            <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <path d="M2 12s3.5-7 10-7 10 7 10 7-3.5 7-10 7S2 12 2 12z"/><circle cx="12" cy="12" r="3"/>
+            </svg>
+          </button>
+        </div>
+        <button id="login-button" class="btn primary" type="submit">Log in</button>
       </form>
       <p id="login-error" class="error" role="alert"></p>
     </div>
   </section>
 
-  <section id="setup-view" hidden>
-    <div class="card">
-      <p style="margin-top:0"><b>The panel password isn't set yet.</b></p>
-      <p class="hint">On the server, in <code>/root/room-assistant-server</code>, run
-        <code>python3 scripts/panel_password.py .env</code>, then
-        <code>docker compose up -d --no-deps api</code>.</p>
+  <section id="setup-view" class="center" hidden>
+    <div class="card auth reveal">
+      <div class="badge" aria-hidden="true">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+          <circle cx="12" cy="12" r="3"/><path d="M19.4 15a1.7 1.7 0 0 0 .3 1.8l.1.1a2 2 0 1 1-2.8 2.8l-.1-.1a1.7 1.7 0 0 0-1.8-.3 1.7 1.7 0 0 0-1 1.5V21a2 2 0 1 1-4 0v-.1a1.7 1.7 0 0 0-1.1-1.5 1.7 1.7 0 0 0-1.8.3l-.1.1a2 2 0 1 1-2.8-2.8l.1-.1a1.7 1.7 0 0 0 .3-1.8 1.7 1.7 0 0 0-1.5-1H3a2 2 0 1 1 0-4h.1a1.7 1.7 0 0 0 1.5-1.1 1.7 1.7 0 0 0-.3-1.8l-.1-.1a2 2 0 1 1 2.8-2.8l.1.1a1.7 1.7 0 0 0 1.8.3H9a1.7 1.7 0 0 0 1-1.5V3a2 2 0 1 1 4 0v.1a1.7 1.7 0 0 0 1 1.5 1.7 1.7 0 0 0 1.8-.3l.1-.1a2 2 0 1 1 2.8 2.8l-.1.1a1.7 1.7 0 0 0-.3 1.8V9a1.7 1.7 0 0 0 1.5 1H21a2 2 0 1 1 0 4h-.1a1.7 1.7 0 0 0-1.5 1z"/>
+        </svg>
+      </div>
+      <h2>Almost ready</h2>
+      <p class="lead">The panel password isn't set yet. On the server:</p>
+      <ol class="steps">
+        <li><div>Open the project folder<br><code>cd /root/room-assistant-server</code></div></li>
+        <li><div>Choose a password<br><code>python3 scripts/panel_password.py .env</code></div></li>
+        <li><div>Restart the API<br><code>docker compose up -d --no-deps api</code></div></li>
+      </ol>
     </div>
   </section>
 
   <section id="panel-view" hidden>
-    <div class="card">
-      <div class="facts">
-        <div class="fact"><span>Last seen</span><b id="seen">–</b></div>
-        <div class="fact"><span>Wi-Fi</span><b id="wifi">–</b></div>
-        <div class="fact"><span>Assistant</span><b id="awake">–</b></div>
-        <div class="fact"><span>Up for</span><b id="uptime">–</b></div>
-        <div class="fact"><span>Firmware</span><b id="firmware">–</b></div>
+    <div id="status-card" class="card reveal" style="--i:0">
+      <div class="status-top">
+        <span class="dot" aria-hidden="true"></span>
+        <div class="status-text" role="status" aria-live="polite">
+          <b id="status-title">Checking…</b>
+          <span id="seen">–</span>
+        </div>
+        <div id="wifi" class="wifi" data-level="0" title="Wi-Fi signal">
+          <span class="wifi-label" id="wifi-text">–</span>
+          <svg viewBox="0 0 24 24" fill="none" stroke-width="2.4" stroke-linecap="round" aria-hidden="true">
+            <path class="bar b3" d="M2.5 9a14 14 0 0 1 19 0"/>
+            <path class="bar b2" d="M5.8 12.6a9 9 0 0 1 12.4 0"/>
+            <path class="bar b1" d="M9 16.1a4.4 4.4 0 0 1 6 0"/>
+            <circle class="wifi-dot" cx="12" cy="19.4" r="1.6" stroke="none"/>
+          </svg>
+        </div>
       </div>
-      <div id="offline-banner" class="banner" hidden>The board is offline. Changes are kept and
-        happen when it's back.</div>
+      <div class="facts">
+        <div class="fact">
+          <svg id="awake-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>
+          </svg>
+          <div><span>Assistant</span><b id="awake">–</b></div>
+        </div>
+        <div class="fact">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <circle cx="12" cy="13" r="8"/><path d="M12 9v4l2.5 2.5M9.5 2.5h5"/>
+          </svg>
+          <div><span>Up for</span><b id="uptime">–</b></div>
+        </div>
+        <div class="fact">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2"/><path d="M9 2v4M15 2v4M9 18v4M15 18v4M2 9h4M2 15h4M18 9h4M18 15h4"/>
+          </svg>
+          <div><span>Firmware</span><b id="firmware">–</b></div>
+        </div>
+      </div>
+      <div id="offline-banner" class="banner" hidden>
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M12 3 2 20h20L12 3zM12 10v4M12 17.5v.01"/>
+        </svg>
+        <div>The board is offline. Changes are kept and happen when it's back.</div>
+      </div>
     </div>
 
-    <h2>Devices</h2>
+    <div class="section-head reveal" style="--i:1">
+      <h2>Devices</h2>
+      <span class="count" id="on-count"></span>
+    </div>
     <div id="devices" class="devices"></div>
-    <div class="row">
-      <button id="all-on" class="btn" type="button">All on</button>
-      <button id="all-off" class="btn" type="button">All off</button>
+    <div class="row reveal" style="--i:6">
+      <button id="all-on" class="btn on" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <path d="M12 3v8M6.3 6.8a8 8 0 1 0 11.4 0"/>
+        </svg>All on
+      </button>
+      <button id="all-off" class="btn" type="button">
+        <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="8.5"/><path d="M8.5 15.5l7-7"/>
+        </svg>All off
+      </button>
     </div>
     <p id="action-error" class="error" role="alert"></p>
 
-    <h2>Speaker volume</h2>
-    <div class="card">
-      <div class="volume">
-        <input id="volume" type="range" min="0" max="100" step="5" value="50" aria-label="Speaker volume">
+    <div class="section-head reveal" style="--i:7"><h2>Speaker</h2></div>
+    <div id="volume-card" class="card reveal" style="--i:8">
+      <div class="volume-head">
+        <span class="badge" aria-hidden="true">
+          <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M4 9.5h3.5L12 5.5v13l-4.5-4H4z" fill="currentColor" fill-opacity=".18"/>
+            <path class="wave w1" d="M15 9.5a3.5 3.5 0 0 1 0 5"/>
+            <path class="wave w2" d="M17.5 7.5a6.5 6.5 0 0 1 0 9"/>
+            <path class="wave w3" d="M20 5.5a9.5 9.5 0 0 1 0 13"/>
+            <path class="mute" d="M16 10l4 4M20 10l-4 4"/>
+          </svg>
+        </span>
+        <div class="volume-text">
+          <b>Volume</b>
+          <span id="volume-note">Safe on USB power</span>
+        </div>
         <output id="volume-value" for="volume">50%</output>
       </div>
-      <p class="hint">Above 50%, power the amplifier from the charger's 5 V, or the board may restart.</p>
+      <div class="range-wrap">
+        <input id="volume" type="range" min="0" max="100" step="5" value="50" aria-label="Speaker volume">
+      </div>
+      <div class="scale" aria-hidden="true"><span>0</span><span class="mark">50 · USB limit</span><span>100</span></div>
     </div>
   </section>
 </main>
 
+<div id="toast" class="toast" role="status" aria-live="polite">
+  <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+    <path d="M5 12.5l4.5 4.5L19 7.5"/>
+  </svg>
+  <span id="toast-text"></span>
+</div>
+
 <script>
 "use strict";
 const DEVICES = [
-  { id: "wall", name: "Wall light", icon: "bulb" },
-  { id: "roof", name: "Roof light", icon: "bulb" },
-  { id: "fan", name: "Fan", icon: "fan" },
-  { id: "socket", name: "Socket", icon: "plug" },
+  { id: "wall", name: "Wall light", kind: "light" },
+  { id: "roof", name: "Roof light", kind: "light" },
+  { id: "fan", name: "Fan", kind: "fan" },
+  { id: "socket", name: "Socket", kind: "socket" },
 ];
 const ICONS = {
-  bulb: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.8.6 1.6 1.6 1.6 2.7V17h4v-.5c0-1.1.8-2.1 1.6-2.7A6 6 0 0 0 12 3z"/>',
-  fan: '<circle cx="12" cy="12" r="1.6"/><path d="M12 10.4C11 7 12 4 14.5 4c2 0 2.5 2.6.5 4.3l-3 2.1M13.6 12c3.4-1 6.4 0 6.4 2.5 0 2-2.6 2.5-4.3.5l-2.1-3M12 13.6c1 3.4 0 6.4-2.5 6.4-2 0-2.5-2.6-.5-4.3l3-2.1M10.4 12C7 13 4 12 4 9.5c0-2 2.6-2.5 4.3-.5l2.1 3"/>',
-  plug: '<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-10 0V8zM12 16v5"/>',
+  light:
+    '<g class="rays"><path d="M12 .5v1.6M4.3 3.6l1.1 1.1M19.7 3.6l-1.1 1.1M1.2 10h1.6M21.2 10h1.6"/></g>' +
+    '<path class="bulb-fill" d="M12 4a6 6 0 0 0-3.6 10.8c.8.6 1.6 1.5 1.6 2.6V18h4v-.6c0-1.1.8-2 1.6-2.6A6 6 0 0 0 12 4z"/>' +
+    '<path d="M9.5 21h5M10 18h4"/>',
+  fan:
+    '<g class="blades"><circle cx="12" cy="12" r="1.8"/>' +
+    '<path d="M12 10.2C11 6.8 12 3.6 14.6 3.6c2.1 0 2.6 2.7.5 4.4l-3.1 2.2M13.8 12c3.4-1 6.6 0 6.6 2.6 0 2.1-2.7 2.6-4.4.5l-2.2-3.1M12 13.8c1 3.4 0 6.6-2.6 6.6-2.1 0-2.6-2.7-.5-4.4l3.1-2.2M10.2 12C6.8 13 3.6 12 3.6 9.4c0-2.1 2.7-2.6 4.4-.5l2.2 3.1"/></g>',
+  socket:
+    '<path d="M9 2.5v5M15 2.5v5M6.5 7.5h11v3.5a5.5 5.5 0 0 1-11 0V7.5zM12 16.5v5"/>' +
+    '<path class="bolt" d="M12.8 9 10.6 12.2h2.6L11.2 15.3" stroke-width="1.6"/>',
 };
+const SUN = '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/>';
+const MOON = '<path d="M20 14.5A8 8 0 0 1 9.5 4a8 8 0 1 0 10.5 10.5z"/>';
 const $ = (id) => document.getElementById(id);
-let lastStatus = null;
 let volumeDragging = false;
 let pollTimer = null;
+let toastTimer = null;
+let currentView = "loading";
+let lastAwake = null;
 
 async function api(path, body) {
   const options = { credentials: "same-origin", headers: { "X-Panel-Request": "1" } };
@@ -188,18 +570,32 @@ async function api(path, body) {
 }
 
 function show(view) {
-  for (const name of ["login", "setup", "panel"]) $(name + "-view").hidden = name !== view;
+  if (view === currentView) return;
+  currentView = view;
+  for (const name of ["loading", "login", "setup", "panel"]) $(name + "-view").hidden = name !== view;
   $("logout").hidden = view !== "panel";
-  $("pill").hidden = view !== "panel";
+  if (view === "login") setTimeout(() => $("password").focus(), 50);
+}
+
+function toast(text, warn) {
+  $("toast-text").textContent = text;
+  $("toast").classList.toggle("warn", Boolean(warn));
+  $("toast").classList.add("show");
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => $("toast").classList.remove("show"), 2600);
+}
+
+function haptic() {
+  if (navigator.vibrate) navigator.vibrate(8);
 }
 
 function ago(seconds) {
-  if (seconds == null) return "never";
-  if (seconds < 3) return "just now";
-  if (seconds < 90) return Math.round(seconds) + " s ago";
-  if (seconds < 5400) return Math.round(seconds / 60) + " min ago";
-  if (seconds < 172800) return Math.round(seconds / 3600) + " h ago";
-  return Math.round(seconds / 86400) + " days ago";
+  if (seconds == null) return "Never seen";
+  if (seconds < 3) return "Seen just now";
+  if (seconds < 90) return "Seen " + Math.round(seconds) + " s ago";
+  if (seconds < 5400) return "Seen " + Math.round(seconds / 60) + " min ago";
+  if (seconds < 172800) return "Seen " + Math.round(seconds / 3600) + " h ago";
+  return "Seen " + Math.round(seconds / 86400) + " days ago";
 }
 
 function duration(seconds) {
@@ -210,77 +606,112 @@ function duration(seconds) {
   return m + " min";
 }
 
-function wifi(rssi) {
-  if (rssi == null) return "–";
-  const quality = rssi >= -60 ? "good" : rssi >= -72 ? "fair" : "weak";
-  return quality + " (" + rssi + " dBm)";
+function wifiLevel(rssi) {
+  if (rssi == null) return 0;
+  return rssi >= -60 ? 3 : rssi >= -72 ? 2 : 1;
 }
 
 function buildDevices() {
   const box = $("devices");
-  for (const device of DEVICES) {
+  DEVICES.forEach((device, index) => {
     const button = document.createElement("button");
     button.type = "button";
-    button.className = "device";
+    button.className = "device reveal";
+    button.style.setProperty("--i", String(index + 2));
+    button.dataset.kind = device.kind;
     button.id = "device-" + device.id;
     button.setAttribute("role", "switch");
     button.setAttribute("aria-checked", "false");
     button.innerHTML =
-      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" ' +
-      'stroke-linejoin="round" aria-hidden="true">' + ICONS[device.icon] + "</svg>" +
+      '<span class="glow" aria-hidden="true"></span>' +
+      '<span class="device-top"><span class="badge" aria-hidden="true">' +
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round">' +
+      ICONS[device.kind] + '</svg></span>' +
+      '<span class="toggle" aria-hidden="true"><span class="knob"></span></span></span>' +
       '<span class="name"></span><span class="state">Off</span>';
     button.querySelector(".name").textContent = device.name;
+    button.setAttribute("aria-label", device.name);
     button.addEventListener("click", () => {
       const on = button.getAttribute("aria-checked") !== "true";
+      haptic();
+      // Show the change at once; the next status confirms or corrects it.
+      button.setAttribute("aria-checked", String(on));
+      button.classList.add("waiting");
+      button.querySelector(".state").textContent = on ? "Turning on" : "Turning off";
       sendRelay(device.id, on);
     });
     box.appendChild(button);
+  });
+}
+
+function renderVolume(value) {
+  $("volume").value = value;
+  $("volume").style.setProperty("--fill", value + "%");
+  $("volume-value").textContent = value + "%";
+  const loud = value > 50;
+  $("volume-card").classList.toggle("loud", loud);
+  $("volume-note").textContent = value === 0 ? "Muted"
+    : loud ? "Power the amp from the charger" : "Safe on USB power";
+  const waves = [[".w1", value > 0], [".w2", value > 33], [".w3", value > 66], [".mute", value === 0]];
+  for (const [selector, visible] of waves) {
+    document.querySelector("#volume-card " + selector).style.opacity = visible ? "1" : "0";
   }
 }
 
 function render(status) {
-  lastStatus = status;
-  const pill = $("pill");
-  pill.textContent = status.online ? "Online" : "Offline";
-  pill.classList.toggle("online", status.online);
+  const card = $("status-card");
+  card.classList.toggle("online", status.online);
+  card.classList.toggle("offline", !status.online);
+  $("status-title").textContent = status.online ? "Board online" : "Board offline";
   $("seen").textContent = ago(status.seconds_since_seen);
-  $("wifi").textContent = status.online ? wifi(status.wifi_rssi) : "–";
+  const level = status.online ? wifiLevel(status.wifi_rssi) : 0;
+  $("wifi").dataset.level = String(level);
+  $("wifi-text").textContent = status.online && status.wifi_rssi != null
+    ? ["", "Weak", "Fair", "Good"][level] + " · " + status.wifi_rssi + " dBm" : "No signal";
   $("awake").textContent = status.awake == null ? "–" : status.awake ? "Awake" : "Asleep";
+  if (status.awake !== lastAwake) {
+    lastAwake = status.awake;
+    $("awake-icon").innerHTML = status.awake ? SUN : MOON;
+  }
   $("uptime").textContent = status.online ? duration(status.uptime_seconds) : "–";
-  $("firmware").textContent = status.firmware_version || "–";
+  $("firmware").textContent = status.firmware_version ? "v" + status.firmware_version : "–";
   $("offline-banner").hidden = status.online;
 
+  let onCount = 0;
   for (const device of DEVICES) {
     const button = $("device-" + device.id);
-    const reported = status.relays ? status.relays[device.id] : false;
+    const reported = status.relays ? Boolean(status.relays[device.id]) : false;
     const pending = status.pending.relays[device.id];
     const waiting = pending !== undefined && pending !== reported;
     const shown = waiting ? pending : reported;
-    button.setAttribute("aria-checked", String(Boolean(shown)));
+    if (shown) onCount += 1;
+    button.setAttribute("aria-checked", String(shown));
     button.classList.toggle("waiting", waiting);
     button.querySelector(".state").textContent = waiting
       ? (pending ? "Turning on" : "Turning off")
       : (reported ? "On" : "Off");
   }
+  $("on-count").innerHTML = "";
+  const strong = document.createElement("b");
+  strong.textContent = String(onCount);
+  $("on-count").append(strong, " of " + DEVICES.length + " on");
 
   if (!volumeDragging) {
     const volume = status.pending.volume ?? status.volume;
-    if (volume != null) {
-      $("volume").value = volume;
-      $("volume-value").textContent = volume + "%";
-    }
+    if (volume != null) renderVolume(volume);
   }
 }
 
 async function refresh() {
   try {
     const { status, data } = await api("/api/v1/panel/status");
-    if (status === 200) { show("panel"); render(data); }
-    else if (status === 401) show("login");
+    if (status === 200) { show("panel"); render(data); return data; }
+    if (status === 401) show("login");
     else if (status === 503) show("setup");
   } catch (_) {
     // Network hiccup: keep what is shown and try again on the next poll.
   }
+  return null;
 }
 
 function schedule() {
@@ -288,48 +719,92 @@ function schedule() {
   if (document.visibilityState === "visible") pollTimer = setTimeout(async () => { await refresh(); schedule(); }, 2000);
 }
 
-async function act(path, body) {
+async function act(path, body, message) {
   $("action-error").textContent = "";
-  const { status, data } = await api(path, body);
+  let result;
+  try {
+    result = await api(path, body);
+  } catch (_) {
+    $("action-error").textContent = "Couldn't reach the server. Check your connection.";
+    await refresh();
+    return;
+  }
+  const { status, data } = result;
   if (status === 401) { show("login"); return; }
   if (status !== 202) {
-    $("action-error").textContent = (data && data.detail && typeof data.detail === "string")
+    $("action-error").textContent = (data && typeof data.detail === "string")
       ? data.detail : "That didn't work (" + status + ").";
   }
-  await refresh();
+  const state = await refresh();
+  if (status === 202 && state && !state.online) toast("Saved: runs when the board is back online", true);
+  else if (status === 202 && message) toast(message);
 }
 
-function sendRelay(relay, on) { act("/api/v1/panel/relays", { relay, on }); }
+function sendRelay(relay, on) { return act("/api/v1/panel/relays", { relay, on }); }
 
-$("all-on").addEventListener("click", () => sendRelay("all", true));
-$("all-off").addEventListener("click", () => sendRelay("all", false));
+async function sendAll(on) {
+  haptic();
+  const buttons = [$("all-on"), $("all-off")];
+  buttons.forEach((b) => { b.disabled = true; });
+  await act("/api/v1/panel/relays", { relay: "all", on }, on ? "Turning everything on" : "Turning everything off");
+  buttons.forEach((b) => { b.disabled = false; });
+}
+
+$("all-on").addEventListener("click", () => sendAll(true));
+$("all-off").addEventListener("click", () => sendAll(false));
 
 const slider = $("volume");
-slider.addEventListener("input", () => { volumeDragging = true; $("volume-value").textContent = slider.value + "%"; });
+slider.addEventListener("input", () => { volumeDragging = true; renderVolume(Number(slider.value)); });
 slider.addEventListener("change", async () => {
-  await act("/api/v1/panel/volume", { value: Number(slider.value) });
+  await act("/api/v1/panel/volume", { value: Number(slider.value) }, "Volume set to " + slider.value + "%");
   volumeDragging = false;
+});
+
+$("eye").addEventListener("click", () => {
+  const field = $("password");
+  const visible = field.type === "password";
+  field.type = visible ? "text" : "password";
+  $("eye").setAttribute("aria-pressed", String(visible));
+  $("eye").setAttribute("aria-label", visible ? "Hide password" : "Show password");
+  field.focus();
 });
 
 $("login-form").addEventListener("submit", async (event) => {
   event.preventDefault();
   const field = $("password");
+  const button = $("login-button");
   $("login-error").textContent = "";
-  const { status, data } = await api("/api/v1/panel/login", { password: field.value });
+  button.disabled = true;
+  button.innerHTML = '<span class="spinner" aria-hidden="true"></span>Logging in';
+  let status = 0, data = null;
+  try {
+    ({ status, data } = await api("/api/v1/panel/login", { password: field.value }));
+  } catch (_) {
+    status = 0;
+  }
+  button.disabled = false;
+  button.textContent = "Log in";
   if (status === 204) {
     field.value = "";
+    field.type = "password";
     await refresh();
     return;
   }
+  const card = document.querySelector("#login-view .auth");
+  card.classList.remove("shake", "reveal");
+  void card.offsetWidth;
+  card.classList.add("shake");
   $("login-error").textContent =
     status === 401 ? "Wrong password." :
     status === 429 ? "Too many tries. Wait a few minutes, then try again." :
     status === 503 ? "The panel password isn't set yet." :
+    status === 0 ? "Couldn't reach the server." :
     ((data && typeof data.detail === "string") ? data.detail : "Login failed (" + status + ").");
+  field.select();
 });
 
 $("logout").addEventListener("click", async () => {
-  await api("/api/v1/panel/logout", {});
+  try { await api("/api/v1/panel/logout", {}); } catch (_) { /* the cookie expires anyway */ }
   show("login");
 });
 

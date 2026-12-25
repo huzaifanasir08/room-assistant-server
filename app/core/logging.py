@@ -1,4 +1,18 @@
+import logging
 import logging.config
+
+# The board syncs every 2 seconds; a successful sync is not worth a log line
+# (about 30,000 a day). Failed ones are still logged.
+QUIET_PATHS = frozenset({"/api/v1/devices/sync"})
+
+
+class QuietSyncFilter(logging.Filter):
+    def filter(self, record: logging.LogRecord) -> bool:
+        # uvicorn's access record: (client, method, path, http version, status)
+        args = record.args
+        if isinstance(args, tuple) and len(args) == 5:
+            return not (args[2] in QUIET_PATHS and args[4] == 200)
+        return True
 
 
 def configure_logging(log_level: str) -> None:
@@ -23,3 +37,6 @@ def configure_logging(log_level: str) -> None:
             },
         }
     )
+    access = logging.getLogger("uvicorn.access")
+    if not any(isinstance(f, QuietSyncFilter) for f in access.filters):
+        access.addFilter(QuietSyncFilter())

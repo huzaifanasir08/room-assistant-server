@@ -152,3 +152,20 @@ def test_report_dataclass_is_what_the_route_builds(store: DeviceStateStore) -> N
         volume=70,
         awake=True,
     )
+
+
+def test_successful_syncs_are_left_out_of_the_access_log() -> None:
+    import logging
+
+    from app.core.logging import QuietSyncFilter
+
+    def record(path: str, status: int) -> logging.LogRecord:
+        return logging.LogRecord(
+            "uvicorn.access", logging.INFO, __file__, 1, '%s - "%s %s HTTP/%s" %d',
+            ("1.2.3.4:5", "POST", path, "1.1", status), None,
+        )
+
+    quiet = QuietSyncFilter()
+    assert not quiet.filter(record("/api/v1/devices/sync", 200))
+    assert quiet.filter(record("/api/v1/devices/sync", 401))
+    assert quiet.filter(record("/api/v1/devices/heartbeat", 200))
