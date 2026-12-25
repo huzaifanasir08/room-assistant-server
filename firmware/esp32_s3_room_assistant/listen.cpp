@@ -163,6 +163,12 @@ bool listenPoll(const int16_t** pcm, size_t* sampleCount) {
     return false;
   }
   if (!readBlock()) {
+    if (speechReady()) {
+      // The recognizer's audio paused (it is paused during an upload, or was
+      // briefly held up); not a broken microphone. Start the block again.
+      Serial.println("No audio from the recognizer for 0.5 s; still listening.");
+      return false;
+    }
     Serial.println("Microphone read failed; stopping listening.");
     listenStop();
     return false;

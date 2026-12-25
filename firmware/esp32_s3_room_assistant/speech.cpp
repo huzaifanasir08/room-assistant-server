@@ -1,45 +1,58 @@
 #include "speech.h"
 
-#include <ESP_SR.h>
 #include <atomic>
-#include <esp32-hal-sr.h>
 #include <freertos/FreeRTOS.h>
 #include <freertos/stream_buffer.h>
 
 #include "mic.h"
+#include "sr_engine.h"
 
 namespace {
 
 constexpr size_t TAP_BYTES = MIC_SAMPLE_RATE_HZ * 2 * sizeof(int16_t);  // 2 s
-constexpr uint32_t PAUSE_SETTLE_MS = 100;  // lets the feed task finish its block
+// Below the model's own (about 0.64), which missed most "Hi Alexa" and "Hey
+// Alexa". Tested with 30 Piper clips in 10 voices (2026-12-25):
+//   default: Alexa 6/10, Hi Alexa 3/10, Hey Alexa 1/10, 0 of 24 sentences woke it
+//   0.55:    Alexa 10/10, Hi Alexa 6/10, Hey Alexa 7/10, 2 of 24 ("electric",
+//            "a lexicon") woke it; the server's check then puts it back to sleep.
+constexpr float DEFAULT_WAKE_THRESHOLD = 0.55f;
 
-enum CommandId { CMD_LIGHT_ON, CMD_LIGHT_OFF, CMD_SLEEP };
+enum CommandId {
+  CMD_LIGHT_ON,
+  CMD_LIGHT_OFF,
+  CMD_SLEEP,
+  CMD_LIGHT_ON_BARE,
+  CMD_LIGHT_OFF_BARE,
+};
 
-// MultiNet matches these phrases only; anything else times out. Bare forms
-// ("light on") cover a command whose first words were spoken during the wake
-// word.
-const sr_cmd_t COMMANDS[] = {
-    {CMD_LIGHT_ON, "turn on the light"},   {CMD_LIGHT_ON, "switch on the light"},
-    {CMD_LIGHT_ON, "turn the light on"},   {CMD_LIGHT_ON, "lights on"},
-    {CMD_LIGHT_ON, "light on"},            {CMD_LIGHT_OFF, "turn off the light"},
-    {CMD_LIGHT_OFF, "switch off the light"}, {CMD_LIGHT_OFF, "turn the light off"},
-    {CMD_LIGHT_OFF, "lights off"},         {CMD_LIGHT_OFF, "light off"},
-    {CMD_SLEEP, "go to sleep"},
+// MultiNet matches these phrases only. Bare forms ("light on") also cover a
+// command whose first words were spoken during the wake word.
+const sr_engine_phrase_t PHRASES[] = {
+    {CMD_LIGHT_ON, "turn on the light"},       {CMD_LIGHT_ON, "switch on the light"},
+    {CMD_LIGHT_ON, "turn the light on"},       {CMD_LIGHT_OFF, "turn off the light"},
+    {CMD_LIGHT_OFF, "switch off the light"},   {CMD_LIGHT_OFF, "turn the light off"},
+    {CMD_SLEEP, "go to sleep"},                {CMD_LIGHT_ON_BARE, "lights on"},
+    {CMD_LIGHT_ON_BARE, "light on"},           {CMD_LIGHT_OFF_BARE, "lights off"},
+    {CMD_LIGHT_OFF_BARE, "light off"},
 };
 
 bool running = false;
 bool paused = false;
+CommandListening listeningMode = CommandListening::Off;
+float wakeThreshold = DEFAULT_WAKE_THRESHOLD;
+
 std::atomic<bool> wakeHeard{false};
-std::atomic<int> commandHeard{-1};
 std::atomic<bool> commandTimedOut{false};
-std::atomic<bool> commandsOnWake{false};
+portMUX_TYPE commandLock = portMUX_INITIALIZER_UNLOCKED;
+bool commandPending = false;
+HeardCommand lastCommand;
 
 StreamBufferHandle_t tap = nullptr;
 StaticStreamBuffer_t tapControl;
 uint8_t* tapStorage = nullptr;
 
 // Called by ESP-SR's feed task for each block of 16 kHz mono audio.
-esp_err_t fillAudio(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
+esp_err_t fillAudio(void* out, size_t len, size_t* bytesRead) {
   int16_t* samples = static_cast<int16_t*>(out);
   const size_t wanted = len / sizeof(int16_t);
   size_t filled = 0;
@@ -58,25 +71,57 @@ esp_err_t fillAudio(void*, void* out, size_t len, size_t* bytesRead, uint32_t) {
   return ESP_OK;
 }
 
-// Called by ESP-SR's handler task; the main loop acts on the flags.
-void onSpeechEvent(void*, sr_event_t event, int commandId, int) {
-  switch (event) {
-    case SR_EVENT_WAKEWORD:
-      if (commandsOnWake) {
-        commandHeard = -1;
-        commandTimedOut = false;
-        sr_set_mode(SR_MODE_COMMAND);
-      }
-      wakeHeard = true;
+HeardCommand toHeardCommand(int commandId, float probability) {
+  HeardCommand heard;
+  heard.probability = probability;
+  heard.heardAt = millis();
+  switch (commandId) {
+    case CMD_LIGHT_ON_BARE:
+      heard.bare = true;
+      [[fallthrough]];
+    case CMD_LIGHT_ON:
+      heard.command = SpeechCommand::LightOn;
       break;
-    case SR_EVENT_COMMAND:
-      commandHeard = commandId;
+    case CMD_LIGHT_OFF_BARE:
+      heard.bare = true;
+      [[fallthrough]];
+    case CMD_LIGHT_OFF:
+      heard.command = SpeechCommand::LightOff;
       break;
-    case SR_EVENT_TIMEOUT:
-      commandTimedOut = true;
+    case CMD_SLEEP:
+      heard.command = SpeechCommand::Sleep;
       break;
     default:
       break;
+  }
+  return heard;
+}
+
+// Called by the recognizer's task; the main loop acts on the flags.
+void onSpeechEvent(sr_engine_event_t event, int commandId, float probability) {
+  switch (event) {
+    case SR_ENGINE_EVENT_WAKE:
+      wakeHeard = true;
+      break;
+    case SR_ENGINE_EVENT_COMMAND: {
+      const HeardCommand heard = toHeardCommand(commandId, probability);
+      portENTER_CRITICAL(&commandLock);
+      lastCommand = heard;
+      commandPending = true;
+      portEXIT_CRITICAL(&commandLock);
+      break;
+    }
+    case SR_ENGINE_EVENT_TIMEOUT:
+      commandTimedOut = true;
+      break;
+  }
+}
+
+sr_commands_mode_t toEngineMode(CommandListening mode) {
+  switch (mode) {
+    case CommandListening::AfterWake: return SR_COMMANDS_AFTER_WAKE;
+    case CommandListening::Continuous: return SR_COMMANDS_CONTINUOUS;
+    default: return SR_COMMANDS_OFF;
   }
 }
 
@@ -96,10 +141,11 @@ bool speechBegin() {
   }
   tap = xStreamBufferCreateStatic(TAP_BYTES, sizeof(int16_t), tapStorage, &tapControl);
 
-  const esp_err_t result = sr_start(fillAudio, nullptr, SR_CHANNELS_MONO, SR_MODE_WAKEWORD, "M",
-                                    COMMANDS, sizeof(COMMANDS) / sizeof(COMMANDS[0]),
-                                    onSpeechEvent, nullptr);
+  const esp_err_t result =
+      sr_engine_start(fillAudio, PHRASES, sizeof(PHRASES) / sizeof(PHRASES[0]), onSpeechEvent);
   if (result != ESP_OK) {
+    // A failed start leaves the models loaded but no tasks running; the
+    // board then works without on-board speech until the next restart.
     Serial.printf(
         "On-board speech did not start (%s): flash the speech models with partition scheme "
         "\"ESP SR 16M\" (see README). Using the server for the wake word instead.\n",
@@ -111,7 +157,10 @@ bool speechBegin() {
     return false;
   }
   running = true;
-  Serial.println("On-board speech ready: wake word \"Alexa\", offline light commands.");
+  if (wakeThreshold > 0.0f) {
+    sr_engine_set_wake_threshold(wakeThreshold);
+  }
+  Serial.println("On-board speech ready: wake word \"Alexa\", light commands.");
   return true;
 }
 
@@ -127,38 +176,74 @@ bool speechWakePending() {
   return wakeHeard.load();
 }
 
-void speechSetCommandsOnWake(bool enabled) {
-  commandsOnWake = enabled;
+void speechSetCommandListening(CommandListening mode) {
+  if (!running || mode == listeningMode) {
+    return;
+  }
+  listeningMode = mode;
+  sr_engine_set_commands(toEngineMode(mode));
 }
 
-void speechListenForWakeWord() {
-  if (running) {
-    sr_set_mode(SR_MODE_WAKEWORD);
+bool speechTakeCommand(HeardCommand* heard) {
+  portENTER_CRITICAL(&commandLock);
+  const bool pending = commandPending;
+  commandPending = false;
+  if (pending) {
+    *heard = lastCommand;
+  }
+  portEXIT_CRITICAL(&commandLock);
+  return pending;
+}
+
+bool speechTakeTimeout() {
+  return commandTimedOut.exchange(false);
+}
+
+HeardCommand speechLastCommand() {
+  portENTER_CRITICAL(&commandLock);
+  const HeardCommand heard = lastCommand;
+  portEXIT_CRITICAL(&commandLock);
+  return heard;
+}
+
+const char* speechCommandName(SpeechCommand command) {
+  switch (command) {
+    case SpeechCommand::LightOn: return "light on";
+    case SpeechCommand::LightOff: return "light off";
+    case SpeechCommand::Sleep: return "go to sleep";
+    default: return "none";
   }
 }
 
-SpeechCommand speechTakeCommand(bool* timedOut) {
-  *timedOut = commandTimedOut.exchange(false);
-  switch (commandHeard.exchange(-1)) {
-    case CMD_LIGHT_ON: return SpeechCommand::LightOn;
-    case CMD_LIGHT_OFF: return SpeechCommand::LightOff;
-    case CMD_SLEEP: return SpeechCommand::Sleep;
-    default: return SpeechCommand::None;
+bool speechSetWakeThreshold(float threshold) {
+  if (!running || !sr_engine_set_wake_threshold(threshold)) {
+    return false;
+  }
+  wakeThreshold = threshold;
+  return true;
+}
+
+float speechWakeThreshold() {
+  return wakeThreshold;
+}
+
+void speechSetCommandThreshold(float threshold) {
+  if (running) {
+    sr_engine_set_command_threshold(threshold);
   }
 }
 
 void speechPause() {
   if (running && !paused) {
-    sr_pause();
+    sr_engine_pause();
     paused = true;
-    delay(PAUSE_SETTLE_MS);
   }
 }
 
 void speechResume() {
   if (running && paused) {
     paused = false;
-    sr_resume();
+    sr_engine_resume();
   }
 }
 

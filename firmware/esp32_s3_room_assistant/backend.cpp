@@ -4,7 +4,9 @@
 #include <HTTPClient.h>
 #include <WiFi.h>
 #include <WiFiClientSecure.h>
+#include <freertos/semphr.h>
 
+#include "adpcm.h"
 #include "secrets.h"
 #include "speaker.h"
 
@@ -69,25 +71,82 @@ constexpr int32_t TURN_CONNECT_TIMEOUT_MS = 10000;
 // server to transcribe, generate and synthesize a reply.
 constexpr uint16_t TURN_RESPONSE_TIMEOUT_MS = 65000;
 constexpr uint16_t AUDIO_DOWNLOAD_TIMEOUT_MS = 20000;
-constexpr size_t MAX_REPLY_AUDIO_BYTES = 3 * 1024 * 1024;  // ~70 s at 22 kHz
+constexpr size_t MAX_REPLY_AUDIO_BYTES = 3 * 1024 * 1024;  // ~70 s at 22 kHz PCM
+// Nginx closes an idle kept-alive connection after 75 s; one idle this long is
+// dropped before use rather than risk a dead socket. The heartbeat (every
+// 30 s) keeps it in use.
+constexpr unsigned long CONNECTION_IDLE_MAX_MS = 60000;
+// Playback starts once this much reply audio is buffered (or all of it), and
+// after an underrun waits for half of it again. The link to the VPS is only a
+// little faster than the 8 KB/s of 16 kHz ADPCM.
+constexpr uint32_t PLAYBACK_BUFFER_MS = 1000;
+constexpr size_t SILENCE_SAMPLES = 512;  // 32 ms at 16 kHz
 
-// Both clients live here so they outlive the HTTPClient that uses one of them.
-struct BackendRequest {
-  WiFiClientSecure tlsClient;
-  WiFiClient plainClient;
-  HTTPClient http;
+// One connection, kept open between requests (HTTP keep-alive), so each
+// request does not pay for a new TLS handshake over the slow link.
+WiFiClientSecure tlsClient;
+WiFiClient plainClient;
+HTTPClient http;
+bool tlsConfigured = false;
+unsigned long connectionUsedAt = 0;
+// Cleared when the server answers 415 to ADPCM (an older server version).
+bool serverTakesAdpcm = true;
+
+// The main loop (questions, replies) and the network task (heartbeats) share
+// the connection; one request at a time.
+SemaphoreHandle_t connectionLock = nullptr;
+StaticSemaphore_t connectionLockBuffer;
+
+class ConnectionGuard {
+ public:
+  explicit ConnectionGuard(TickType_t wait)
+      : held_(connectionLock != nullptr && xSemaphoreTake(connectionLock, wait) == pdTRUE) {}
+  ~ConnectionGuard() {
+    if (held_) {
+      xSemaphoreGive(connectionLock);
+    }
+  }
+  bool held() const { return held_; }
+
+ private:
+  bool held_;
 };
 
 bool startsWith(const char* text, const char* prefix) {
   return strncmp(text, prefix, strlen(prefix)) == 0;
 }
 
-bool beginRequest(BackendRequest& request, const char* path) {
+NetworkClient& activeClient() {
+  if (backendUsesTls()) {
+    return tlsClient;
+  }
+  return plainClient;
+}
+
+void dropConnection() {
+  http.end();
+  tlsClient.stop();
+  plainClient.stop();
+}
+
+// Starts a request on the kept connection (or a new one). Returns whether the
+// connection was already open, through *reused.
+bool beginRequest(const char* path, bool* reused = nullptr) {
   const String url = String(BACKEND_BASE_URL) + path;
+  if (activeClient().connected() && millis() - connectionUsedAt >= CONNECTION_IDLE_MAX_MS) {
+    dropConnection();
+  }
+  if (reused != nullptr) {
+    *reused = activeClient().connected();
+  }
+  http.setReuse(true);
 
   if (backendUsesTls()) {
-    request.tlsClient.setCACert(ROOT_CA);
-    if (!request.http.begin(request.tlsClient, url)) {
+    if (!tlsConfigured) {
+      tlsClient.setCACert(ROOT_CA);
+      tlsConfigured = true;
+    }
+    if (!http.begin(tlsClient, url)) {
       Serial.println("Could not initialize HTTPS request.");
       return false;
     }
@@ -96,7 +155,7 @@ bool beginRequest(BackendRequest& request, const char* path) {
 
 #ifdef ALLOW_INSECURE_LAN_HTTP
   if (startsWith(BACKEND_BASE_URL, "http://")) {
-    if (!request.http.begin(request.plainClient, url)) {
+    if (!http.begin(plainClient, url)) {
       Serial.println("Could not initialize HTTP request.");
       return false;
     }
@@ -110,7 +169,22 @@ bool beginRequest(BackendRequest& request, const char* path) {
   return false;
 }
 
-void addDeviceAuthHeaders(HTTPClient& http) {
+// Ends a request whose response was read completely; the connection stays
+// open for the next one if the server allows it.
+void finishRequest() {
+  http.end();
+  connectionUsedAt = millis();
+}
+
+// A kept connection the server had already closed fails like this before any
+// response; the request is then sent again on a new connection.
+bool isStaleConnectionError(int statusCode) {
+  return statusCode == HTTPC_ERROR_SEND_HEADER_FAILED ||
+         statusCode == HTTPC_ERROR_SEND_PAYLOAD_FAILED ||
+         statusCode == HTTPC_ERROR_NOT_CONNECTED || statusCode == HTTPC_ERROR_CONNECTION_LOST;
+}
+
+void addDeviceAuthHeaders() {
   http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
   http.addHeader("X-Device-ID", DEVICE_ID);
 }
@@ -118,7 +192,7 @@ void addDeviceAuthHeaders(HTTPClient& http) {
 void printTurnFailure(int statusCode, const String& body) {
   switch (statusCode) {
     case 400:
-      Serial.println("400: server rejected the PCM (empty or odd byte count).");
+      Serial.println("400: server rejected the audio (empty, odd byte count or bad ADPCM).");
       break;
     case 401:
       Serial.println("401: device ID or token does not match the server .env.");
@@ -133,7 +207,7 @@ void printTurnFailure(int statusCode, const String& body) {
       Serial.println("413: recording is over the 960,000-byte limit.");
       break;
     case 415:
-      Serial.println("415: server expected Content-Type application/octet-stream.");
+      Serial.println("415: server did not accept the audio's Content-Type.");
       break;
     case 422:
       Serial.println("422: no usable speech recognized. Speak louder/closer or raise gain with '+'.");
@@ -192,12 +266,6 @@ const char* wakeWordHeader(WakeWord wakeWord) {
   }
 }
 
-struct WavInfo {
-  size_t dataOffset;
-  size_t dataBytes;
-  uint32_t sampleRateHz;
-};
-
 uint32_t readLe32(const uint8_t* p) {
   return p[0] | (p[1] << 8) | (p[2] << 16) | (static_cast<uint32_t>(p[3]) << 24);
 }
@@ -206,82 +274,91 @@ uint16_t readLe16(const uint8_t* p) {
   return p[0] | (p[1] << 8);
 }
 
-// Accepts uncompressed mono 16-bit WAV, the format the server's Piper output uses.
-bool parseWav(const uint8_t* wav, size_t size, WavInfo* info) {
-  if (size < 12 || memcmp(wav, "RIFF", 4) != 0 || memcmp(wav + 8, "WAVE", 4) != 0) {
+// Reads exactly `count` bytes (or discards them when `out` is null).
+bool readExact(NetworkClient* stream, uint8_t* out, size_t count) {
+  uint8_t scratch[64];
+  unsigned long lastData = millis();
+  while (count > 0) {
+    if (millis() - lastData >= AUDIO_DOWNLOAD_TIMEOUT_MS) {
+      return false;
+    }
+    const size_t available = stream->available();
+    if (available == 0) {
+      if (!stream->connected()) {
+        return false;
+      }
+      delay(1);
+      continue;
+    }
+    const size_t wanted = min(count, out == nullptr ? sizeof(scratch) : count);
+    const size_t got = stream->readBytes(out == nullptr ? scratch : out, min(available, wanted));
+    if (out != nullptr) {
+      out += got;
+    }
+    count -= got;
+    lastData = millis();
+  }
+  return true;
+}
+
+struct ReplyFormat {
+  bool adpcm;
+  uint32_t sampleRateHz;
+  size_t dataBytes;
+};
+
+// Reads the WAV header from the stream, up to the start of the audio data.
+// Accepts mono 16-bit PCM and mono IMA ADPCM with 256-byte blocks.
+bool readWavHeader(NetworkClient* stream, size_t bodyBytes, ReplyFormat* format) {
+  uint8_t header[40];
+  size_t consumed = 12;
+  if (!readExact(stream, header, 12) || memcmp(header, "RIFF", 4) != 0 ||
+      memcmp(header + 8, "WAVE", 4) != 0) {
     Serial.println("Reply audio is not a WAV file.");
     return false;
   }
-
   bool formatOk = false;
-  size_t offset = 12;
-  while (offset + 8 <= size) {
-    const uint8_t* chunk = wav + offset;
-    const size_t chunkSize = readLe32(chunk + 4);
-    const size_t body = offset + 8;
-    if (memcmp(chunk, "fmt ", 4) == 0 && body + 16 <= size) {
-      const uint16_t format = readLe16(wav + body);
-      const uint16_t channels = readLe16(wav + body + 2);
-      const uint16_t bits = readLe16(wav + body + 14);
-      info->sampleRateHz = readLe32(wav + body + 4);
-      formatOk = format == 1 && channels == 1 && bits == 16;
-      if (!formatOk) {
-        Serial.printf("Unsupported WAV format: format=%u channels=%u bits=%u\n", format, channels, bits);
-        return false;
-      }
-    } else if (memcmp(chunk, "data", 4) == 0) {
+  while (true) {
+    if (!readExact(stream, header, 8)) {
+      Serial.println("Reply audio ended before its data.");
+      return false;
+    }
+    consumed += 8;
+    const size_t chunkSize = readLe32(header + 4);
+    const size_t padded = chunkSize + (chunkSize & 1);
+    if (memcmp(header, "data", 4) == 0) {
       if (!formatOk) {
         Serial.println("WAV data chunk before fmt chunk.");
         return false;
       }
-      info->dataOffset = body;
-      // Streaming writers sometimes leave the size unset; trust the file length.
-      info->dataBytes = min(chunkSize, size - body) & ~static_cast<size_t>(1);
-      return true;
+      format->dataBytes = min(chunkSize, bodyBytes > consumed ? bodyBytes - consumed : 0);
+      return format->dataBytes > 0;
     }
-    offset = body + chunkSize + (chunkSize & 1);
-  }
-  Serial.println("WAV file has no audio data.");
-  return false;
-}
-
-// Reads the response body into a new PSRAM buffer; the caller frees it.
-uint8_t* downloadBody(HTTPClient& http, size_t* length) {
-  const int declared = http.getSize();
-  if (declared > static_cast<int>(MAX_REPLY_AUDIO_BYTES)) {
-    Serial.printf("Reply audio too large (%d bytes).\n", declared);
-    return nullptr;
-  }
-  const size_t capacity = declared > 0 ? declared : MAX_REPLY_AUDIO_BYTES;
-  uint8_t* buffer = static_cast<uint8_t*>(ps_malloc(capacity));
-  if (buffer == nullptr) {
-    Serial.println("Could not allocate the reply audio buffer in PSRAM.");
-    return nullptr;
-  }
-
-  NetworkClient* stream = http.getStreamPtr();
-  size_t received = 0;
-  unsigned long lastData = millis();
-  while (received < capacity && millis() - lastData < AUDIO_DOWNLOAD_TIMEOUT_MS) {
-    const size_t available = stream->available();
-    if (available > 0) {
-      received += stream->readBytes(buffer + received, min(available, capacity - received));
-      lastData = millis();
-    } else if (declared <= 0 && !http.connected()) {
-      break;  // length unknown: the server closed the connection at the end
-    } else {
-      delay(1);
+    if (memcmp(header, "fmt ", 4) == 0 && chunkSize >= 16 && chunkSize <= sizeof(header)) {
+      if (!readExact(stream, header, padded)) {
+        return false;
+      }
+      consumed += padded;
+      const uint16_t tag = readLe16(header);
+      const uint16_t channels = readLe16(header + 2);
+      const uint16_t blockAlign = readLe16(header + 12);
+      const uint16_t bits = readLe16(header + 14);
+      format->sampleRateHz = readLe32(header + 4);
+      format->adpcm = tag == 0x11;
+      formatOk = channels == 1 && ((tag == 1 && bits == 16) ||
+                                   (tag == 0x11 && blockAlign == ADPCM_BLOCK_BYTES && bits == 4));
+      if (!formatOk) {
+        Serial.printf("Unsupported WAV format: format=%u channels=%u bits=%u block=%u\n", tag,
+                      channels, bits, blockAlign);
+        return false;
+      }
+      continue;
     }
+    if (!readExact(stream, nullptr, padded)) {
+      return false;
+    }
+    consumed += padded;
   }
-
-  if (declared > 0 && received != static_cast<size_t>(declared)) {
-    Serial.printf("Reply audio download incomplete (%u of %d bytes).\n",
-                  static_cast<unsigned>(received), declared);
-    free(buffer);
-    return nullptr;
-  }
-  *length = received;
-  return buffer;
 }
 
 }  // namespace
@@ -290,81 +367,149 @@ bool backendUsesTls() {
   return startsWith(BACKEND_BASE_URL, "https://");
 }
 
-int postJson(const char* path, const String& payload) {
-  BackendRequest request;
-  if (!beginRequest(request, path)) {
-    return -1;
+void backendBegin() {
+  if (connectionLock == nullptr) {
+    connectionLock = xSemaphoreCreateMutexStatic(&connectionLockBuffer);
+  }
+}
+
+bool backendConnected() {
+  ConnectionGuard guard(0);
+  return guard.held() && activeClient().connected();
+}
+
+int postJson(const char* path, const String& payload, bool waitForConnection) {
+  ConnectionGuard guard(waitForConnection ? portMAX_DELAY : 0);
+  if (!guard.held()) {
+    return BACKEND_BUSY;
+  }
+  int statusCode = 0;
+  const unsigned long startedAt = millis();
+  bool reusedAny = false;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool reused = false;
+    if (!beginRequest(path, &reused)) {
+      return -1;
+    }
+    http.setConnectTimeout(JSON_CONNECT_TIMEOUT_MS);
+    http.setTimeout(JSON_TIMEOUT_MS);
+    http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
+    http.addHeader("Content-Type", "application/json");
+    reusedAny = reused;
+    statusCode = http.POST(payload);
+    if (statusCode < 0 && reused && isStaleConnectionError(statusCode)) {
+      dropConnection();
+      continue;
+    }
+    break;
   }
 
-  HTTPClient& http = request.http;
-  http.setConnectTimeout(JSON_CONNECT_TIMEOUT_MS);
-  http.setTimeout(JSON_TIMEOUT_MS);
-  http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
-  http.addHeader("Content-Type", "application/json");
-
-  const int statusCode = http.POST(payload);
   if (statusCode == 200) {
-    Serial.printf("POST %s -> 200 OK\n", path);
+    http.getString();  // read it all, so the connection can be reused
+    Serial.printf("POST %s -> 200 OK (%lu ms, %s connection)\n", path, millis() - startedAt,
+                  reusedAny ? "kept" : "new");
+    finishRequest();
   } else if (statusCode > 0) {
     Serial.printf("POST %s -> HTTP %d: %s\n", path, statusCode, http.getString().c_str());
+    finishRequest();
   } else {
-    Serial.printf("HTTP request failed: %s\n",
+    Serial.printf("HTTP request failed after %lu ms: %s\n", millis() - startedAt,
                   http.errorToString(statusCode).c_str());
+    dropConnection();
   }
-
-  http.end();
   return statusCode;
 }
 
+namespace {
+
+int sendTurn(const uint8_t* body, size_t bytes, bool adpcm, TurnResult* result, WakeWord wakeWord,
+             const String& sessionId) {
+  int statusCode = 0;
+  unsigned long elapsedMs = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool reused = false;
+    if (!beginRequest("/api/v1/assistant/turn", &reused)) {
+      return -1;
+    }
+    http.setConnectTimeout(TURN_CONNECT_TIMEOUT_MS);
+    http.setTimeout(TURN_RESPONSE_TIMEOUT_MS);
+    addDeviceAuthHeaders();
+    http.addHeader("Content-Type", adpcm ? "audio/x-ima-adpcm" : "application/octet-stream");
+    if (adpcm) {
+      http.addHeader("X-Reply-Audio", "ima-adpcm");
+    }
+    if (const char* mode = wakeWordHeader(wakeWord)) {
+      http.addHeader("X-Wake-Word", mode);
+    }
+    if (sessionId.length() > 0) {
+      http.addHeader("X-Session-ID", sessionId);
+    }
+
+    Serial.printf("Uploading %u bytes (%s) to /api/v1/assistant/turn...\n",
+                  static_cast<unsigned>(bytes), adpcm ? "ADPCM" : "PCM");
+    const unsigned long startedAt = millis();
+    // HTTPClient::POST takes a non-const pointer but only reads the payload.
+    statusCode = http.POST(const_cast<uint8_t*>(body), bytes);
+    elapsedMs = millis() - startedAt;
+    if (statusCode < 0 && reused && isStaleConnectionError(statusCode)) {
+      Serial.println("The kept connection was closed; reconnecting.");
+      dropConnection();
+      continue;
+    }
+    break;
+  }
+
+  if (statusCode <= 0) {
+    Serial.printf("Turn upload failed after %lu ms: %s\n", elapsedMs,
+                  http.errorToString(statusCode).c_str());
+    dropConnection();
+    return statusCode;
+  }
+
+  const String response = http.getString();
+  finishRequest();
+  Serial.printf("Turn HTTP status %d after %lu ms\n", statusCode, elapsedMs);
+  if (statusCode == HTTP_CODE_OK) {
+    printTurnSuccess(response, result);
+  } else if (!(statusCode == 415 && adpcm)) {
+    printTurnFailure(statusCode, response);
+  }
+  return statusCode;
+}
+
+}  // namespace
+
 int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result,
                       WakeWord wakeWord, const String& sessionId) {
+  ConnectionGuard guard(portMAX_DELAY);
   TurnResult ignored;
   if (result == nullptr) {
     result = &ignored;
   }
   *result = TurnResult{};
-  BackendRequest request;
-  if (!beginRequest(request, "/api/v1/assistant/turn")) {
-    return -1;
+
+  const size_t samples = bytes / sizeof(int16_t);
+  uint8_t* encoded = nullptr;
+  size_t encodedBytes = 0;
+  if (serverTakesAdpcm) {
+    encoded = static_cast<uint8_t*>(ps_malloc(adpcmEncodedSize(samples)));
+    if (encoded != nullptr) {
+      encodedBytes = adpcmEncode(pcm, samples, encoded);
+    }
   }
 
-  HTTPClient& http = request.http;
-  http.setConnectTimeout(TURN_CONNECT_TIMEOUT_MS);
-  http.setTimeout(TURN_RESPONSE_TIMEOUT_MS);
-  addDeviceAuthHeaders(http);
-  http.addHeader("Content-Type", "application/octet-stream");
-  if (const char* mode = wakeWordHeader(wakeWord)) {
-    http.addHeader("X-Wake-Word", mode);
+  int statusCode;
+  if (encoded != nullptr) {
+    statusCode = sendTurn(encoded, encodedBytes, true, result, wakeWord, sessionId);
+    free(encoded);
+    if (statusCode != 415) {
+      return statusCode;
+    }
+    serverTakesAdpcm = false;
+    Serial.println("The server does not take ADPCM (older version); sending PCM from now on.");
   }
-  if (sessionId.length() > 0) {
-    http.addHeader("X-Session-ID", sessionId);
-  }
-
-  Serial.printf("Uploading %u bytes to /api/v1/assistant/turn...\n",
-                static_cast<unsigned>(bytes));
-  const unsigned long startedAt = millis();
-  // HTTPClient::POST takes a non-const pointer but only reads the payload.
-  const int statusCode =
-      http.POST(reinterpret_cast<uint8_t*>(const_cast<int16_t*>(pcm)), bytes);
-  const unsigned long elapsedMs = millis() - startedAt;
-
-  if (statusCode <= 0) {
-    Serial.printf("Turn upload failed after %lu ms: %s\n", elapsedMs,
-                  http.errorToString(statusCode).c_str());
-    http.end();
-    return statusCode;
-  }
-
-  const String body = http.getString();
-  Serial.printf("Turn HTTP status %d after %lu ms\n", statusCode, elapsedMs);
-  if (statusCode == HTTP_CODE_OK) {
-    printTurnSuccess(body, result);
-  } else {
-    printTurnFailure(statusCode, body);
-  }
-
-  http.end();
-  return statusCode;
+  return sendTurn(reinterpret_cast<const uint8_t*>(pcm), bytes, false, result, wakeWord,
+                  sessionId);
 }
 
 bool playReplyAudio(const String& path, StopCheck shouldStop, void (*onPlaybackStart)()) {
@@ -372,56 +517,151 @@ bool playReplyAudio(const String& path, StopCheck shouldStop, void (*onPlaybackS
     Serial.println("Playback failed: not an assistant audio path.");
     return false;
   }
+  ConnectionGuard guard(portMAX_DELAY);
 
-  BackendRequest request;
-  if (!beginRequest(request, path.c_str())) {
-    Serial.println("Playback failed: could not start the download.");
-    return false;
+  int statusCode = 0;
+  for (int attempt = 0; attempt < 2; ++attempt) {
+    bool reused = false;
+    if (!beginRequest(path.c_str(), &reused)) {
+      Serial.println("Playback failed: could not start the download.");
+      return false;
+    }
+    http.setTimeout(AUDIO_DOWNLOAD_TIMEOUT_MS);
+    addDeviceAuthHeaders();
+    statusCode = http.GET();
+    if (statusCode < 0 && reused && isStaleConnectionError(statusCode)) {
+      dropConnection();
+      continue;
+    }
+    break;
   }
-  HTTPClient& http = request.http;
-  http.setTimeout(AUDIO_DOWNLOAD_TIMEOUT_MS);
-  addDeviceAuthHeaders(http);
-
-  Serial.println("Downloading reply audio...");
   const unsigned long startedAt = millis();
-  const int statusCode = http.GET();
   if (statusCode != HTTP_CODE_OK) {
     Serial.printf("Playback failed: audio download HTTP %d%s\n", statusCode,
                   statusCode == 404 ? " (expired, or requested with a different device ID)" : "");
-    http.end();
+    dropConnection();
     return false;
   }
 
-  size_t length = 0;
-  uint8_t* wav = downloadBody(http, &length);
-  http.end();
-  if (wav == nullptr) {
-    Serial.println("Playback failed: download error.");
+  const int declared = http.getSize();
+  NetworkClient* stream = http.getStreamPtr();
+  ReplyFormat format{};
+  if (declared <= 0 || declared > static_cast<int>(MAX_REPLY_AUDIO_BYTES) ||
+      !readWavHeader(stream, declared, &format)) {
+    Serial.printf("Playback failed: unusable reply audio (%d bytes).\n", declared);
+    dropConnection();
+    return false;
+  }
+  uint8_t* audio = static_cast<uint8_t*>(ps_malloc(format.dataBytes));
+  if (audio == nullptr) {
+    Serial.println("Playback failed: no PSRAM for the reply audio.");
+    dropConnection();
     return false;
   }
 
-  WavInfo info{};
-  bool ok = parseWav(wav, length, &info);
-  if (ok) {
-    const size_t samples = info.dataBytes / sizeof(int16_t);
-    Serial.printf("Playing reply: %.1f s at %lu Hz (downloaded %u bytes in %lu ms)\n",
-                  static_cast<float>(samples) / info.sampleRateHz,
-                  static_cast<unsigned long>(info.sampleRateHz), static_cast<unsigned>(length),
-                  millis() - startedAt);
-    if (onPlaybackStart != nullptr) {
-      onPlaybackStart();
+  // Bytes per decoded block: one ADPCM block, or as many PCM bytes.
+  const size_t unitBytes = format.adpcm ? ADPCM_BLOCK_BYTES : ADPCM_SAMPLES_PER_BLOCK * 2;
+  const size_t bytesPerSecond = format.adpcm ? format.sampleRateHz / 2 : format.sampleRateHz * 2;
+  const size_t bufferBytes = bytesPerSecond * PLAYBACK_BUFFER_MS / 1000;
+  int16_t samples[ADPCM_SAMPLES_PER_BLOCK + 1];
+
+  size_t received = 0;
+  size_t played = 0;
+  bool playing = false;
+  bool rebuffering = false;
+  bool stopped = false;
+  bool failed = false;
+  unsigned underruns = 0;
+  unsigned long firstSoundAt = 0;
+  unsigned long downloadedAt = 0;
+  unsigned long lastData = millis();
+
+  while (played < format.dataBytes) {
+    // Take whatever the network has; the amplifier write below paces the loop.
+    const size_t available = stream->available();
+    if (available > 0 && received < format.dataBytes) {
+      received += stream->readBytes(audio + received, min(available, format.dataBytes - received));
+      lastData = millis();
+    } else if (received < format.dataBytes &&
+               (!stream->connected() || millis() - lastData >= AUDIO_DOWNLOAD_TIMEOUT_MS)) {
+      Serial.printf("Playback failed: download stopped at %u of %u bytes.\n",
+                    static_cast<unsigned>(received), static_cast<unsigned>(format.dataBytes));
+      failed = true;
+      break;
     }
-    const PlayResult result = speakerPlay(reinterpret_cast<const int16_t*>(wav + info.dataOffset),
-                                          samples, info.sampleRateHz, shouldStop);
-    free(wav);
-    if (result == PlayResult::Stopped) {
-      Serial.println("Playback stopped.");
-      return true;
+
+    const bool complete = received == format.dataBytes;
+    if (complete && downloadedAt == 0) {
+      downloadedAt = millis();
     }
-    ok = result == PlayResult::Done;
+    const size_t buffered = received - played;
+    if (!playing) {
+      if (buffered < bufferBytes && !complete) {
+        delay(2);
+        continue;
+      }
+      if (!speakerStreamBegin(format.sampleRateHz)) {
+        failed = true;
+        break;
+      }
+      playing = true;
+      firstSoundAt = millis();
+      if (onPlaybackStart != nullptr) {
+        onPlaybackStart();
+      }
+    }
+    if (shouldStop != nullptr && shouldStop()) {
+      stopped = true;
+      break;
+    }
+
+    if (rebuffering && (buffered >= bufferBytes / 2 || complete)) {
+      rebuffering = false;
+    }
+    if (!rebuffering && (buffered >= unitBytes || (complete && buffered > 0))) {
+      const size_t bytes = min(unitBytes, buffered);
+      size_t count;
+      if (format.adpcm) {
+        count = adpcmDecodeBlock(audio + played, bytes, samples);
+      } else {
+        count = bytes / 2;
+        memcpy(samples, audio + played, count * 2);
+      }
+      played += bytes;
+      if (count > 0 && !speakerStreamWrite(samples, count)) {
+        failed = true;
+        break;
+      }
+    } else {
+      if (!rebuffering) {
+        rebuffering = true;
+        ++underruns;
+      }
+      speakerStreamWrite(nullptr, SILENCE_SAMPLES);
+    }
+  }
+  if (playing) {
+    speakerStreamEnd();
+  }
+  free(audio);
+
+  if (stopped || failed || received < format.dataBytes) {
+    dropConnection();  // the rest of the response is still on its way
   } else {
-    free(wav);
+    finishRequest();
   }
-  Serial.println(ok ? "Playback done." : "Playback failed: could not play the audio.");
-  return ok;
+
+  const unsigned long elapsedMs = (downloadedAt != 0 ? downloadedAt : millis()) - startedAt;
+  Serial.printf(
+      "Reply audio: %u bytes %s at %lu Hz, first sound after %lu ms, %.1f KB/s, %u underruns\n",
+      static_cast<unsigned>(format.dataBytes), format.adpcm ? "ADPCM" : "PCM",
+      static_cast<unsigned long>(format.sampleRateHz),
+      playing ? firstSoundAt - startedAt : 0UL,
+      elapsedMs > 0 ? received / 1.024f / elapsedMs : 0.0f, underruns);
+  if (stopped) {
+    Serial.println("Playback stopped.");
+    return true;
+  }
+  Serial.println(failed ? "Playback failed: could not play the audio." : "Playback done.");
+  return !failed;
 }

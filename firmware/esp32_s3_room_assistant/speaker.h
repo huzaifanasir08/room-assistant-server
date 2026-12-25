@@ -22,5 +22,12 @@ using StopCheck = bool (*)();
 PlayResult speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz,
                        StopCheck shouldStop = nullptr);
 
+// Streamed playback, for audio that arrives over the network: begin, write
+// blocks as they come (each write blocks until the amplifier has room, which
+// paces the caller), end. A null `samples` writes `count` samples of silence.
+bool speakerStreamBegin(uint32_t sampleRateHz);
+bool speakerStreamWrite(const int16_t* samples, size_t count);
+void speakerStreamEnd();
+
 // Plays a sine tone, to check the speaker wiring without the server.
 bool speakerBeep(uint32_t frequencyHz, uint32_t durationMs);

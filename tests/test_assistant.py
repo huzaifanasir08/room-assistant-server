@@ -1,6 +1,7 @@
 import asyncio
 import io
 import json
+import struct
 import sys
 import types
 import wave
@@ -12,6 +13,7 @@ import httpx
 import pytest
 
 from app.config import get_settings
+from app.core import adpcm
 from app.main import app
 from app.services import assistant as assistant_module
 from app.services.assistant import (
@@ -80,6 +82,7 @@ def post_turn(
     content_type: str = "application/octet-stream",
     session_id: str | None = None,
     wake_word: str | None = None,
+    reply_audio: str | None = None,
 ) -> httpx.Response:
     async def send() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
@@ -90,6 +93,8 @@ def post_turn(
             headers: dict[str, str] = {"Content-Type": content_type}
             if wake_word is not None:
                 headers["X-Wake-Word"] = wake_word
+            if reply_audio is not None:
+                headers["X-Reply-Audio"] = reply_audio
             if token is not None:
                 headers["Authorization"] = f"Bearer {token}"
             if device_id is not None:
@@ -492,3 +497,75 @@ def test_invalid_wake_word_header_is_rejected(
     mocked_assistant: AssistantService,
 ) -> None:
     assert post_turn(wake_word="sometimes").status_code == 422
+
+
+def test_adpcm_turn_is_decoded_before_transcription(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    pcm = bytes(range(256)) * 40  # 5120 bytes, 2560 samples
+    heard: list[int] = []
+
+    async def transcribe(audio: bytes) -> str:
+        heard.append(len(audio))
+        return "Hello."
+
+    monkeypatch.setattr(mocked_assistant, "_transcribe", transcribe)
+
+    response = post_turn(adpcm.encode_blocks(pcm), content_type="audio/x-ima-adpcm")
+
+    assert response.status_code == 200
+    assert heard and abs(heard[0] - len(pcm)) <= 2
+
+
+@pytest.mark.parametrize(
+    ("body", "status_code"),
+    [
+        (b"", 400),
+        (b"\x00\x00\x63\x00" + bytes(252), 400),  # step index 99
+        (bytes(4) * 70_000, 413),
+    ],
+)
+def test_invalid_adpcm_turns_are_rejected(
+    mocked_assistant: AssistantService,
+    body: bytes,
+    status_code: int,
+) -> None:
+    assert post_turn(body, content_type="audio/x-ima-adpcm").status_code == status_code
+
+
+def test_adpcm_reply_audio_is_16_khz_ima_adpcm_wav(
+    mocked_assistant: AssistantService,
+) -> None:
+    response = post_turn(reply_audio="ima-adpcm")
+
+    assert response.status_code == 200
+    reference = response.json()["audio"]
+    assert reference["sample_format"] == "ima_adpcm"
+    assert reference["sample_rate_hz"] == 16000
+
+    audio = get_audio(response.json()["turn_id"])
+    assert audio.status_code == 200
+    assert audio.headers["X-Audio-Sample-Format"] == "ima_adpcm"
+    wav = audio.content
+    assert wav[:4] == b"RIFF" and wav[8:12] == b"WAVE"
+    fmt_tag, channels, rate = struct.unpack_from("<HHI", wav, 20)
+    assert (fmt_tag, channels, rate) == (0x11, 1, 16000)
+    data_at = wav.index(b"data") + 8
+    samples = len(adpcm.decode_blocks(wav[data_at:])) // 2
+    assert abs(samples - 1600) <= 2  # 0.1 s of the mocked 22.05 kHz reply
+
+
+def test_default_reply_audio_stays_pcm_wav(mocked_assistant: AssistantService) -> None:
+    response = post_turn()
+
+    assert response.json()["audio"]["sample_format"] == "pcm_s16le"
+    audio = get_audio(response.json()["turn_id"])
+    with wave.open(io.BytesIO(audio.content), "rb") as wav_file:
+        assert wav_file.getframerate() == 22050
+
+
+def test_invalid_reply_audio_header_is_rejected(
+    mocked_assistant: AssistantService,
+) -> None:
+    assert post_turn(reply_audio="mp3").status_code == 422

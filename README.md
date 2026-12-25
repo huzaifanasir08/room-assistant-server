@@ -34,7 +34,8 @@ containers on this VPS:
 | Speech generation | Piper `en_US-lessac-medium` (was `en_US-libritts-high`) | libritts-high: warm 2.2-second WAV in 3.2 seconds, about 274 MiB peak RSS with two CPUs. lessac-medium is faster; production switched to it on 2026-12-25 (0.3-4.6 s per reply on the VPS) |
 
 These are smoke benchmarks, not a representative accuracy or latency study.
-The API and LLM containers have CPU and memory limits and accept only one
+The API and LLM containers have CPU and memory limits (the API may use 3 of
+the VPS's 4 CPUs, with 3 Whisper threads; the LLM 1.5) and accept only one
 assistant turn at a time. Whisper is English-only in this v1 contract.
 
 The model downloader pins repository revisions and verifies file sizes and
@@ -90,6 +91,14 @@ an individual 64 KiB chunk. The body is raw 16 kHz mono signed 16-bit
 little-endian PCM, without a WAV header. Maximum duration is 30 seconds
 (960,000 bytes).
 
+The body may instead be IMA ADPCM, a quarter of the size, with
+`Content-Type: audio/x-ima-adpcm`: 16 kHz mono in 256-byte blocks of 505
+samples, the layout of a WAV IMA ADPCM `data` chunk without the WAV header
+(each block: the first sample as int16, the step index as uint8, a zero byte,
+then 252 bytes of 4-bit codes, low nibble first; the last block may be
+shorter). The firmware uses it because its link to the VPS is slow
+([app/core/adpcm.py](app/core/adpcm.py) is the reference codec).
+
 Required headers:
 
 ```text
@@ -122,7 +131,18 @@ awake) a leading wake phrase is removed and anything else is answered as usual.
 In both modes, the wake phrase alone answers `processing_status:
 "wake_word_only"`. A wake phrase followed by a question is answered with the
 wake phrase removed from `recognized_text` and from the text the model sees.
-Without the header the transcript is used unchanged. Example:
+Without the header the transcript is used unchanged.
+
+Optional reply format header:
+
+```text
+X-Reply-Audio: ima-adpcm
+```
+
+With it, the reply audio is resampled to 16 kHz and served as a standard IMA
+ADPCM WAV (format 0x11, 256-byte blocks; `sample_format: "ima_adpcm"`,
+`sample_rate_hz: 16000` in the response), about a sixth of the size of the
+default 22.05 kHz PCM WAV. Any other value is rejected with 422. Example:
 
 ```sh
 curl --fail-with-body \
@@ -160,7 +180,7 @@ response headers. The relative audio URL uses the same HTTPS hostname.
 
 The API waits for recognition, response generation, and speech generation
 before returning `processing_status: "completed"`. It returns 400 for empty or
-odd-length PCM, 401 for invalid device credentials, 404 for an unknown/expired
+odd-length PCM or invalid ADPCM, 401 for invalid device credentials, 404 for an unknown/expired
 session or audio response, 413 for a body over 960,000 bytes, 415 for an
 unsupported content type, 422 when no usable speech is recognized, 503 when
 models are unavailable or another device's turn is running, and 504 on model
@@ -229,7 +249,7 @@ curl --fail https://assistant.huzaifanasir.dev/health
 
 The firmware in
 [firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
-(v0.9.0) runs on its own once powered (a USB phone charger is enough): it
+(v0.10.0) runs on its own once powered (a USB phone charger is enough): it
 listens with the INMP441 from boot, talks to the server over HTTPS, and keeps
 working for the light when the internet is down.
 
@@ -237,7 +257,7 @@ working for the light when the internet is down.
 |---|---|---|
 | Asleep | the board listens for "Alexa" itself; nothing is sent | same |
 | "Alexa, question" | sent to the server, answer printed and played | says "I'm offline. I can only switch the light." |
-| "Alexa, turn on/off the light" | through the server's transcript and the allow-list below | recognized on the board, no internet needed |
+| "Alexa, turn on/off the light" | recognized on the board and switched at once; unclear cases go through the server's allow-list below | recognized on the board, no internet needed |
 | "go to sleep" / a minute without a question | back to sleep | back to sleep |
 
 How it works:
@@ -249,20 +269,64 @@ How it works:
   "Alexa" from the transcript. Awake, every utterance is a question until "go
   to sleep" (also "stop listening", "goodbye", "good night") or a minute
   without one. Saying "Alexa" while a reply plays stops it.
-- **Offline light commands.** When the server can't be reached, "Alexa" starts
-  about 6 seconds of on-board command recognition (MultiNet7 English) for fixed
-  phrases: "turn on/off the light", "switch on/off the light", "turn the light
-  on/off", "lights on/off", "light on/off", "go to sleep". Anything else ends
-  with "I'm offline". The board counts as offline when Wi-Fi is down, the clock
+- **"Hi Alexa" and "Hey Alexa".** The model is trained on "Alexa" alone, and
+  at its built-in threshold (about 0.64) a run-together "Hey Alexa" often
+  scored too low. The firmware sets 0.55. Measured with 30 Piper clips in 10
+  voices played through PC speakers, plus 24 sentences without the wake word:
+
+  | Threshold | "Alexa" | "Hi Alexa" | "Hey Alexa" | False wakes |
+  |---|---|---|---|---|
+  | built-in (~0.64) | 6/10 | 3/10 | 1/10 | 0/24 |
+  | 0.60 | 9/10 | 5/10 | 5/10 | 1/24 |
+  | 0.55 (default) | 10/10 | 6/10 | 7/10 | 2/24 |
+  | 0.48 | 10/10 | 7/10 | 8/10 | 2/24 |
+
+  The false wakes came from words that sound like it ("electric", "a
+  lexicon"). When the wake word fired well inside a recording, the board asks
+  the server to confirm "Alexa" is in the transcript (`X-Wake-Word: required`)
+  and goes back to sleep, silently, if it isn't. `T0.6` makes it stricter.
+- **Light commands on the board first.** The board itself recognizes fixed
+  phrases (MultiNet7 English): "turn on/off the light", "switch on/off the
+  light", "turn the light on/off", "go to sleep", and the short "lights
+  on/off", "light on/off". It listens for them for about 6 seconds after
+  "Alexa", and all the time while awake (not while a reply plays, so the
+  reply's words can't switch the light). Online, a full phrase in an
+  utterance no longer than 3.5 s is carried out on the board within about a
+  second, with no upload; the short phrases (which "is the light on?" also
+  matches), longer sentences and everything else go to the server, whose
+  allow-list handles questions, negations and other devices. Measured with
+  Piper clips: right after "Alexa" the board recognized 20 of 24 commands; while
+  already awake, without "Alexa", only about 3 in 10 (Espressif's command model
+  does best in a window that opens at the wake word). What it misses goes to the
+  server and is still switched, about 5 s later. In about 100 tries it never
+  picked a wrong command. A known limit: a short negation such as "don't turn
+  on the light" can still match on the board; the board says "Light on." so it
+  is noticed.
+- **Offline.** When the server can't be reached, all of those phrases work
+  after "Alexa"; anything else ends with "I'm offline". The board counts as offline when Wi-Fi is down, the clock
   isn't set yet (HTTPS needs it), or the last request got no answer; heartbeats
-  every 30 seconds bring it back online. Wi-Fi reconnects and the clock sync
-  run in the background, so a dead router never freezes the board.
+  every 30 seconds bring it back online. Wi-Fi reconnects, the clock sync, the
+  heartbeat and reopening a dropped server connection (a new TLS handshake
+  takes 4-6 s) all run in a background task, so neither a dead router nor a
+  slow handshake keeps the board from hearing commands.
 - **Spoken offline replies.** The ESP32 has no English text-to-speech, so the
   few things it says without the server ("Light on.", "Light off.", "I'm
   offline...", "Going to sleep.", "Only the light is connected.", "I can't
   reach the server right now.") are clips recorded once with the server's own
   Piper voice by [firmware/tools/make_voice_clips.py](firmware/tools/make_voice_clips.py)
   into `voice_clips.h` (16 kHz, about 250 KB of flash).
+- **Fast over a slow link.** The board's TCP window is fixed at 5.7 KB, which
+  limits it to about 12 KB/s over the ~0.5 s round trip to the VPS. So
+  questions are sent as IMA ADPCM (a quarter of the size of 16-bit PCM), the
+  reply comes back as 16 kHz ADPCM (`X-Reply-Audio: ima-adpcm`, about 8 KB per
+  second of speech, a sixth of the PCM WAV), playback starts once 1 s of it
+  is buffered instead of after the whole download, and all requests share one
+  kept-open HTTPS connection (no new TLS handshake per request; the heartbeat
+  every 30 s keeps it under Nginx's 75 s idle limit). Against an older server
+  that refuses ADPCM (415) it falls back to PCM. Measured on the VPS:
+  "Alexa, what is the capital of France?" is answered 5.2 s after the
+  question ends and the voice starts 0.4 s later (it was 17-20 s in v0.9.0);
+  a request on the kept connection takes 0.2-1 s.
 - **Short memory.** The board sends back the server's `session_id`
   (`X-Session-ID`), so a follow-up ("and Spain?") continues the conversation.
   It starts a new one after 5 minutes without a question, when the server says
@@ -293,8 +357,12 @@ answered). [firmware/sr_test/](firmware/sr_test/) is a standalone check of the
 wake word and commands (no Wi-Fi).
 
 Over the serial monitor, `t` turns listening off and on, `a` turns the wake
-word off (every utterance answered) and on, `n` forgets the conversation, `m`
-toggles a level meter, `r` records 5 seconds and prints sample, duration, byte
+word off (every utterance answered) and on, `n` forgets the conversation,
+`T<value>` sets the wake word threshold (0.4-0.99, lower wakes more easily;
+`T0` restores the default), `M<value>` sets the board's command threshold
+for testing (a restart restores the default), `i` prints the wake threshold,
+the last command the board heard with its probability and the recognizer's
+counters, `m` toggles a level meter, `r` records 5 seconds and prints sample, duration, byte
 and RMS figures, and `s` records 5 seconds and sends it. `x`, `w`, `p` and `l`
 are microphone diagnostics (the on-board recognizer pauses while they run);
 `w` pairs with [firmware/tools/capture_wav.py](firmware/tools/capture_wav.py)
@@ -319,7 +387,8 @@ switches anything: after each turn the firmware compares the recognized text
 with a fixed set of phrases ("turn on the light", "lights off", "switch off the
 lamp", ...). If one matches, it switches the relay, beeps, and skips the spoken
 reply (it says "Light on/off." instead). Questions and negations ("is the light on", "don't turn on the light")
-never switch anything, and asking for a device that is not connected ("turn on
+never switch anything (nor does any text ending in "?", because speech
+recognition sometimes drops the question word: "the light on?"), and asking for a device that is not connected ("turn on
 the fan") is refused. Serial commands: `c light <on|off|toggle>`, `c status`,
 `c polarity <low|high>` (saved in flash; single-relay boards are either active
 low or active high), and `V<text>` to test a phrase without speaking it. `k`
@@ -349,10 +418,10 @@ To test the firmware against a server on your own computer before deploying:
    the VPS token.
 2. Build, download the models, and start the stack with the local override.
    It publishes port 8088 on all interfaces instead of `127.0.0.1`, gives each
-   container 4 CPU cores and 4 threads instead of the VPS's 1.5 (both use the
+   container 4 CPU cores and 4 threads (the VPS: 3 CPUs and 3 Whisper threads
+   for the API, 1.5 CPUs and 2 threads for the LLM; both use the
    `en_US-lessac-medium` voice). On an 8-core PC a warm turn takes about
-   4 s (speech to text ~1.5-2 s, reply ~0.5 s, voice ~1.8 s), against 8-10 s
-   with the VPS settings.
+   4 s (speech to text ~1.5-2 s, reply ~0.5 s, voice ~1.8 s).
 
    ```sh
    docker compose build api

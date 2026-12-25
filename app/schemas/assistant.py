@@ -9,7 +9,8 @@ class AssistantAudioReference(BaseModel):
     content_type: Literal["audio/wav"]
     sample_rate_hz: int
     channels: Literal[1]
-    sample_format: Literal["pcm_s16le"]
+    # ima_adpcm: a WAV with format 0x11, 256-byte blocks (see app.core.adpcm).
+    sample_format: Literal["pcm_s16le", "ima_adpcm"]
 
 
 class AssistantTurnResponse(BaseModel):

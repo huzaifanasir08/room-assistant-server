@@ -10,7 +10,9 @@ services:
       llm:
         condition: service_started
     restart: unless-stopped
-    cpus: "1.5"
+    # Turns run one at a time, so speech recognition gets most of the VPS's 4
+    # CPUs while it runs; this is a cap, not a reservation.
+    cpus: "3.0"
     mem_limit: 1g
     environment:
       ROOM_ASSISTANT_SERVICE_NAME: ${ROOM_ASSISTANT_SERVICE_NAME:-room-assistant}
@@ -19,7 +21,7 @@ services:
       ROOM_ASSISTANT_DEVICE_ID: ${ROOM_ASSISTANT_DEVICE_ID:-room-esp32-01}
       ROOM_ASSISTANT_DEVICE_TOKEN: ${ROOM_ASSISTANT_DEVICE_TOKEN:-}
       ROOM_ASSISTANT_WHISPER_MODEL_PATH: /app/models/ggml-tiny.en-q5_1.bin
-      ROOM_ASSISTANT_WHISPER_THREADS: "2"
+      ROOM_ASSISTANT_WHISPER_THREADS: "3"
       ROOM_ASSISTANT_WHISPER_TIMEOUT_SECONDS: "60"
       ROOM_ASSISTANT_LLM_BASE_URL: http://llm:8080
       ROOM_ASSISTANT_LLM_TIMEOUT_SECONDS: "30"

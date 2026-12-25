@@ -87,6 +87,44 @@ PlayResult speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRate
   return stopped ? PlayResult::Stopped : PlayResult::Done;
 }
 
+namespace {
+uint32_t streamRateHz = 0;
+}
+
+bool speakerStreamBegin(uint32_t sampleRateHz) {
+  if (streamRateHz != 0 || !start(sampleRateHz)) {
+    return false;
+  }
+  streamRateHz = sampleRateHz;
+  return true;
+}
+
+bool speakerStreamWrite(const int16_t* samples, size_t count) {
+  if (streamRateHz == 0) {
+    return false;
+  }
+  for (size_t offset = 0; offset < count; offset += CHUNK_FRAMES) {
+    const size_t frames = min(CHUNK_FRAMES, count - offset);
+    for (size_t i = 0; i < frames; ++i) {
+      const int16_t sample = samples == nullptr ? 0 : scaled(samples[offset + i]);
+      stereo[2 * i] = sample;
+      stereo[2 * i + 1] = sample;
+    }
+    if (!writeFrames(frames)) {
+      Serial.println("Speaker write failed.");
+      return false;
+    }
+  }
+  return true;
+}
+
+void speakerStreamEnd() {
+  if (streamRateHz != 0) {
+    stop(streamRateHz);
+    streamRateHz = 0;
+  }
+}
+
 bool speakerBeep(uint32_t frequencyHz, uint32_t durationMs) {
   if (!start(BEEP_RATE_HZ)) {
     return false;

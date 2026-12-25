@@ -17,6 +17,7 @@ from uuid import UUID, uuid4
 import httpx
 
 from app.config import Settings
+from app.core import adpcm
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +47,9 @@ WAKE_PHRASE = re.compile(
 )
 MAX_WORDS_BEFORE_WAKE_PHRASE = 3  # "okay so Alexa, ..." still counts
 WakeWordMode = Literal["off", "required", "optional"]
+# "wav": Piper's 16-bit PCM WAV as is. "ima-adpcm": resampled to 16 kHz and
+# IMA ADPCM-encoded (a quarter of the size), for the ESP32's slow link.
+ReplyAudioFormat = Literal["wav", "ima-adpcm"]
 
 
 def split_wake_phrase(transcript: str) -> tuple[bool, str]:
@@ -112,6 +116,16 @@ def _synthesize_wav(model_path: Path, config_path: Path, text: str) -> bytes:
         return output.getvalue()
 
 
+def _wav_to_ima_adpcm(wav_data: bytes) -> bytes:
+    with wave.open(io.BytesIO(wav_data), "rb") as wav_file:
+        source_rate_hz = wav_file.getframerate()
+        pcm = wav_file.readframes(wav_file.getnframes())
+    pcm = adpcm.resample(pcm, source_rate_hz, adpcm.SAMPLE_RATE_HZ)
+    return adpcm.ima_adpcm_wav(
+        adpcm.encode_blocks(pcm), len(pcm) // 2, adpcm.SAMPLE_RATE_HZ
+    )
+
+
 def preload_voice(settings: Settings) -> None:
     """Loads the configured Piper voice so the first turn is not slowed down."""
     model_path = Path(settings.piper_model_path)
@@ -134,10 +148,14 @@ class _Session:
     last_access: float
 
 
+SampleFormat = Literal["pcm_s16le", "ima_adpcm"]
+
+
 @dataclass
 class CachedAudio:
     data: bytes
     sample_rate_hz: int
+    sample_format: SampleFormat = "pcm_s16le"
 
 
 @dataclass
@@ -145,6 +163,7 @@ class _CachedAudio:
     device_id: str
     data: bytes
     sample_rate_hz: int
+    sample_format: SampleFormat
     expires_at: float
 
 
@@ -166,6 +185,7 @@ class AssistantService:
         audio: bytes,
         requested_session_id: UUID | None,
         wake_word: WakeWordMode = "off",
+        reply_format: ReplyAudioFormat = "wav",
     ) -> dict[str, Any]:
         # One turn at a time. A new turn from the device that owns the running
         # turn replaces it (the user asked something else); any other device
@@ -187,6 +207,7 @@ class AssistantService:
                     audio=audio,
                     requested_session_id=requested_session_id,
                     wake_word=wake_word,
+                    reply_format=reply_format,
                 )
             )
             self._current_turn = turn
@@ -210,6 +231,7 @@ class AssistantService:
         audio: bytes,
         requested_session_id: UUID | None,
         wake_word: WakeWordMode = "off",
+        reply_format: ReplyAudioFormat = "wav",
     ) -> dict[str, Any]:
         session_id, history = self._get_history(device_id, requested_session_id)
         started_at = time.monotonic()
@@ -245,6 +267,11 @@ class AssistantService:
 
         started_at = time.monotonic()
         wav_data, sample_rate_hz = await self._synthesize(assistant_text)
+        sample_format: SampleFormat = "pcm_s16le"
+        if reply_format == "ima-adpcm":
+            wav_data = await self._encode_ima_adpcm(wav_data)
+            sample_rate_hz = adpcm.SAMPLE_RATE_HZ
+            sample_format = "ima_adpcm"
         synthesis_ms = int((time.monotonic() - started_at) * 1000)
         turn_id = uuid4()
 
@@ -260,6 +287,7 @@ class AssistantService:
             device_id=device_id,
             audio=wav_data,
             sample_rate_hz=sample_rate_hz,
+            sample_format=sample_format,
         )
         logger.info(
             "assistant turn complete input_bytes=%d transcription_ms=%d "
@@ -281,7 +309,7 @@ class AssistantService:
                 "content_type": "audio/wav",
                 "sample_rate_hz": sample_rate_hz,
                 "channels": 1,
-                "sample_format": "pcm_s16le",
+                "sample_format": sample_format,
             },
         }
 
@@ -292,7 +320,11 @@ class AssistantService:
         if cached is None or cached.device_id != device_id:
             return None
         self._audio.move_to_end(key)
-        return CachedAudio(data=cached.data, sample_rate_hz=cached.sample_rate_hz)
+        return CachedAudio(
+            data=cached.data,
+            sample_rate_hz=cached.sample_rate_hz,
+            sample_format=cached.sample_format,
+        )
 
     async def _transcribe(self, audio: bytes) -> str:
         if (
@@ -434,6 +466,14 @@ class AssistantService:
             raise AssistantModelUnavailableError from error
         return wav_data, sample_rate_hz
 
+    @staticmethod
+    async def _encode_ima_adpcm(wav_data: bytes) -> bytes:
+        try:
+            return await asyncio.to_thread(_wav_to_ima_adpcm, wav_data)
+        except (wave.Error, EOFError, adpcm.AdpcmError) as error:
+            logger.warning("reply audio encoding failed error=%s", type(error).__name__)
+            raise AssistantModelUnavailableError from error
+
     def _get_history(
         self,
         device_id: str,
@@ -482,6 +522,7 @@ class AssistantService:
         device_id: str,
         audio: bytes,
         sample_rate_hz: int,
+        sample_format: SampleFormat = "pcm_s16le",
     ) -> None:
         self._prune_expired()
         key = str(turn_id)
@@ -489,6 +530,7 @@ class AssistantService:
             device_id=device_id,
             data=audio,
             sample_rate_hz=sample_rate_hz,
+            sample_format=sample_format,
             expires_at=time.monotonic() + AUDIO_CACHE_SECONDS,
         )
         self._audio_bytes += len(audio)

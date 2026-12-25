@@ -97,9 +97,28 @@ VoiceCommandResult notACommand() {
   return VoiceCommandResult::None;
 }
 
+// True when the transcript ends with a question mark. Speech recognition can
+// drop the question word ("is the light on?" heard as "the light on?") but
+// usually keeps the mark, and a question must never switch anything.
+bool isQuestion(const String& text) {
+  for (int i = static_cast<int>(text.length()) - 1; i >= 0; --i) {
+    const char c = text[i];
+    if (c == '?') {
+      return true;
+    }
+    if (!isspace(static_cast<unsigned char>(c)) && c != '"' && c != '\'' && c != ')') {
+      return false;
+    }
+  }
+  return false;
+}
+
 }  // namespace
 
 VoiceCommandResult handleVoiceCommand(const String& text) {
+  if (isQuestion(text)) {
+    return notACommand();
+  }
   String words[MAX_COMMAND_WORDS];
   bool tooLong = false;
   const size_t count = tokenize(text, words, MAX_COMMAND_WORDS, &tooLong);

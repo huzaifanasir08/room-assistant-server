@@ -3,7 +3,8 @@
 #include <Arduino.h>
 
 // On-board speech recognition (Espressif ESP-SR, runs without internet):
-// the "Alexa" wake word (WakeNet9) and a few fixed light commands (MultiNet7).
+// the "Alexa" wake word (WakeNet9) and a few fixed light commands (MultiNet7),
+// through sr_engine.c.
 //
 // ESP-SR reads the microphone in its own tasks. Every block it reads is also
 // copied into a 2-second buffer, which hands-free listening (listen.cpp)
@@ -16,7 +17,17 @@
 
 enum class SpeechCommand { None, LightOn, LightOff, Sleep };
 
-// Starts recognition in wake word mode. Call after micBegin().
+struct HeardCommand {
+  SpeechCommand command = SpeechCommand::None;
+  // A bare phrase ("light on", "lights off") rather than a full one ("turn on
+  // the light"). Bare phrases also match questions such as "is the light on",
+  // so online they are left to the server.
+  bool bare = false;
+  float probability = 0.0f;
+  unsigned long heardAt = 0;  // millis()
+};
+
+// Starts recognition (wake word only). Call after micBegin().
 bool speechBegin();
 bool speechReady();
 
@@ -25,18 +36,29 @@ bool speechTakeWake();
 // True if the wake word was heard and not yet taken (leaves the flag set).
 bool speechWakePending();
 
-// Offline commands. While set (the server is unreachable), hearing the wake
-// word switches straight to listening for a light command for about 6 s, in
-// the recognizer's own task, so "Alexa, turn on the light" in one breath
-// keeps the start of the command. speechTakeCommand returns the command once;
-// *timedOut is set once when the window ended without one. Afterwards call
-// speechListenForWakeWord().
-void speechSetCommandsOnWake(bool enabled);
-void speechListenForWakeWord();
-SpeechCommand speechTakeCommand(bool* timedOut);
+// When the command phrases are listened for. AfterWake: one window of about
+// 6 s after each wake word (speechTakeTimeout reports its end without a
+// command). Continuous: all the time, wake word included. The wake word is
+// always listened for.
+enum class CommandListening { Off, AfterWake, Continuous };
+void speechSetCommandListening(CommandListening mode);
+// True once per recognized command; fills *heard.
+bool speechTakeCommand(HeardCommand* heard);
+bool speechTakeTimeout();
+// The last command heard, for diagnostics.
+HeardCommand speechLastCommand();
+const char* speechCommandName(SpeechCommand command);
+
+// Wake word sensitivity: 0.4-0.9999, lower wakes more easily (also falsely).
+// 0 = the model's own threshold. Returns false if refused.
+bool speechSetWakeThreshold(float threshold);
+float speechWakeThreshold();
+
+// Command recognition threshold (0-1, lower accepts less certain matches).
+void speechSetCommandThreshold(float threshold);
 
 // Stops ESP-SR reading the microphone (for diagnostics that read it
-// directly) and starts it again.
+// directly, and uploads) and starts it again.
 void speechPause();
 void speechResume();
 

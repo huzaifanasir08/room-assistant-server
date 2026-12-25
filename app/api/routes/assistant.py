@@ -25,6 +25,7 @@ from app.services.assistant import (
     AssistantService,
     AssistantSessionNotFoundError,
     AssistantTimeoutError,
+    ReplyAudioFormat,
     WakeWordMode,
 )
 
@@ -53,6 +54,7 @@ async def assistant_turn(
     device_id: Annotated[str | None, Header(alias="X-Device-ID")] = None,
     session_id: Annotated[str | None, Header(alias="X-Session-ID")] = None,
     wake_word: Annotated[str | None, Header(alias="X-Wake-Word")] = None,
+    reply_audio: Annotated[str | None, Header(alias="X-Reply-Audio")] = None,
 ) -> AssistantTurnResponse:
     authenticated_device_id = device_id or ""
     verify_device_credentials(authenticated_device_id, credentials, settings)
@@ -68,6 +70,17 @@ async def assistant_turn(
             )
         wake_word_mode = "required" if wake_word == "required" else "optional"
 
+    # X-Reply-Audio: ima-adpcm -> the reply audio is 16 kHz IMA ADPCM instead
+    # of Piper's PCM WAV (for the ESP32's slow link).
+    reply_format: ReplyAudioFormat = "wav"
+    if reply_audio is not None:
+        if reply_audio != "ima-adpcm":
+            raise HTTPException(
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+                detail="X-Reply-Audio must be 'ima-adpcm'",
+            )
+        reply_format = "ima-adpcm"
+
     requested_session_id: UUID | None = None
     if session_id is not None:
         try:
@@ -82,6 +95,7 @@ async def assistant_turn(
         request,
         max_bytes=MAX_TURN_AUDIO_BYTES,
         too_large_detail="Audio turn exceeds the 960000-byte limit",
+        allow_adpcm=True,
     )
     try:
         result = await service.process_turn(
@@ -89,6 +103,7 @@ async def assistant_turn(
             audio=audio,
             requested_session_id=requested_session_id,
             wake_word=wake_word_mode,
+            reply_format=reply_format,
         )
     except AssistantBusyError as error:
         raise HTTPException(
@@ -156,6 +171,6 @@ async def get_assistant_audio(
             "Cache-Control": "no-store",
             "X-Audio-Sample-Rate": str(cached.sample_rate_hz),
             "X-Audio-Channels": "1",
-            "X-Audio-Sample-Format": "pcm_s16le",
+            "X-Audio-Sample-Format": cached.sample_format,
         },
     )
