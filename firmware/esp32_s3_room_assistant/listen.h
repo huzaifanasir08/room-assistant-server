@@ -8,6 +8,11 @@
 
 bool listenStart();
 void listenStop();
+
+// Drops buffered audio and any utterance being recorded. Call after playing
+// sound or a long network request, so the speaker's own voice or stale audio
+// is not taken for speech.
+void listenFlush();
 bool listenActive();
 
 // True while an utterance is being captured (callers should avoid slow work

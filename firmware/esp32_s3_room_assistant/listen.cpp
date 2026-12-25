@@ -3,6 +3,7 @@
 #include <math.h>
 
 #include "mic.h"
+#include "speech.h"
 
 namespace {
 
@@ -15,6 +16,7 @@ constexpr size_t START_BLOCKS = 3;              // ~100 ms of loud audio starts 
 constexpr size_t PREROLL_BLOCKS = 10;           // keep ~320 ms before the trigger
 constexpr size_t END_SILENCE_BLOCKS = 25;       // ~800 ms pause ends the utterance
 constexpr size_t MIN_VOICED_BLOCKS = 8;         // ignore sounds shorter than ~250 ms
+constexpr uint32_t TAP_TIMEOUT_MS = 500;        // the speech tasks deliver every ~32 ms
 constexpr uint32_t MAX_UTTERANCE_SECONDS = 10;
 constexpr size_t MAX_UTTERANCE_SAMPLES = MIC_SAMPLE_RATE_HZ * MAX_UTTERANCE_SECONDS;
 
@@ -36,10 +38,14 @@ float toDbfs(float rms) {
   return rms > 0.0f ? 20.0f * log10f(rms / 32768.0f) : -120.0f;
 }
 
+// With on-board speech running, the audio comes from its copy of the
+// microphone stream; otherwise straight from the microphone.
 bool readBlock() {
   size_t filled = 0;
   while (filled < BLOCK_SAMPLES) {
-    const size_t read = micRead(block + filled, BLOCK_SAMPLES - filled);
+    const size_t read = speechReady()
+                            ? speechReadAudio(block + filled, BLOCK_SAMPLES - filled, TAP_TIMEOUT_MS)
+                            : micRead(block + filled, BLOCK_SAMPLES - filled);
     if (read == 0) {
       return false;
     }
@@ -135,6 +141,13 @@ void listenStop() {
   free(utterance);
   utterance = nullptr;
   Serial.println("Listening stopped.");
+}
+
+void listenFlush() {
+  speechFlushAudio();
+  if (state != State::Idle) {
+    resetWaiting();
+  }
 }
 
 bool listenActive() {

@@ -1,5 +1,6 @@
 #include "voice_commands.h"
 
+#include "prompts.h"
 #include "relays.h"
 #include "speaker.h"
 
@@ -117,14 +118,20 @@ VoiceCommandResult handleVoiceCommand(const String& text) {
     return refuse("both \"on\" and \"off\" were heard");
   }
   if (p.missingDevice != nullptr) {
-    return refuse(String("no ") + p.missingDevice + " is connected, only the light");
+    Serial.printf("Ambiguous command: no %s is connected, only the light. Nothing was switched.\n",
+                  p.missingDevice);
+    playPrompt(Prompt::NotConnected);
+    return VoiceCommandResult::Ambiguous;
   }
 
-  const bool on = p.onWords > 0;
+  switchLight(p.onWords > 0);
+  return VoiceCommandResult::Executed;
+}
+
+void switchLight(bool on) {
   relaySet(RELAY_LIGHT, on);
   Serial.printf("Command executed: %s %s\n", RELAYS[RELAY_LIGHT].label, on ? "ON" : "OFF");
-  speakerBeep(on ? 1200 : 500, 150);
-  return VoiceCommandResult::Executed;
+  playPrompt(on ? Prompt::LightOn : Prompt::LightOff);
 }
 
 namespace {

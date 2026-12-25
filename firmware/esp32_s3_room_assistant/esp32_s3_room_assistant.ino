@@ -7,33 +7,45 @@
 #include "backend.h"
 #include "listen.h"
 #include "mic.h"
+#include "prompts.h"
 #include "relays.h"
 #include "secrets.h"
 #include "speaker.h"
+#include "speech.h"
+#include "status_led.h"
 #include "voice_commands.h"
 
 // Arduino IDE board settings: ESP32S3 Dev Module, Flash Size 16MB,
-// PSRAM "OPI PSRAM", USB CDC On Boot "Enabled".
+// PSRAM "OPI PSRAM", USB CDC On Boot "Enabled",
+// Partition Scheme "ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)".
+// The speech models are flashed once with the sketch; see README.
 
-constexpr const char* FIRMWARE_VERSION = "0.8.0";
+constexpr const char* FIRMWARE_VERSION = "0.9.0";
 
-constexpr unsigned long WIFI_RETRY_MS = 10000;
-constexpr unsigned long CLOCK_RETRY_MS = 60000;
+constexpr unsigned long WIFI_RETRY_MS = 30000;
 constexpr unsigned long HTTP_RETRY_MS = 10000;
 constexpr unsigned long HEARTBEAT_INTERVAL_MS = 30000;
-constexpr unsigned long CONNECT_TIMEOUT_MS = 15000;
-constexpr unsigned long NTP_TIMEOUT_MS = 15000;
+constexpr time_t CLOCK_VALID_AFTER = 1704067200;  // 2024-01-01
 constexpr uint32_t RECORD_SECONDS = 5;
 constexpr uint32_t METER_INTERVAL_MS = 250;
 // Awake mode ends after this long without a question.
 constexpr unsigned long AWAKE_TIMEOUT_MS = 60000;
+// The server remembers the conversation; the board starts a new one after
+// this long without a question.
+constexpr unsigned long CONVERSATION_MEMORY_MS = 5UL * 60UL * 1000UL;
+// An utterance this short that ends right after the wake word was just
+// "Alexa", so it is not sent.
+constexpr unsigned long WAKE_ONLY_MAX_MS = 1500;
 constexpr const char* WAKE_WORD_NAME = "Alexa";
+// The on-board command window is about 6 s; this ends it if no timeout came.
+constexpr unsigned long OFFLINE_COMMAND_MAX_MS = 9000;
 
 // Declared before any function so the IDE's generated prototypes can use it.
 enum class RecordAction { StatsOnly, Upload, DumpToSerial };
 
-bool wifiAttempted = false;
-bool clockAttempted = false;
+bool wifiStarted = false;
+bool wifiWasConnected = false;
+bool clockStarted = false;
 bool clockReady = false;
 bool testMessageSent = false;
 bool testAttempted = false;
@@ -44,60 +56,25 @@ bool meterEnabled = false;
 // Serial Monitor.
 bool sendRecordingsToPc = false;
 unsigned long lastWifiAttempt = 0;
-unsigned long lastClockAttempt = 0;
 unsigned long lastTestAttempt = 0;
 unsigned long lastHeartbeat = 0;
+// Whether the last request reached the server (any HTTP answer). False until
+// the first heartbeat, and whenever the internet or the server is down.
+bool serverReachable = false;
 
-// The ESP32 microphone listens from boot. Asleep, only an utterance that opens
-// with the wake word is answered ("Alexa, what time is it?" or just "Alexa").
-// Awake, every utterance is a question until "go to sleep" or a minute of
-// silence. 'a' turns the wake word off: then every utterance is answered.
+// The ESP32 microphone listens from boot. Asleep, nothing is sent anywhere:
+// the on-board recognizer waits for the wake word. Awake, every utterance is
+// a question for the server until "go to sleep" or a minute of silence.
+// Offline, the wake word starts the on-board light commands instead.
+// 'a' turns the wake word off: then every utterance is answered.
 bool wakeWordEnabled = true;
 bool assistantAwake = false;
+bool awaitingOfflineCommand = false;
 unsigned long lastQuestionAt = 0;
-
-bool connectToWifi() {
-  if (WiFi.status() == WL_CONNECTED) {
-    return true;
-  }
-
-  Serial.printf("Connecting to Wi-Fi: %s\n", WIFI_SSID);
-  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
-  const unsigned long startedAt = millis();
-
-  while (WiFi.status() != WL_CONNECTED &&
-         millis() - startedAt < CONNECT_TIMEOUT_MS) {
-    delay(250);
-    Serial.print(".");
-  }
-  Serial.println();
-
-  if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("Wi-Fi connection failed; will retry.");
-    return false;
-  }
-
-  Serial.print("Wi-Fi connected. IP address: ");
-  Serial.println(WiFi.localIP());
-  return true;
-}
-
-bool synchronizeClock() {
-  Serial.println("Synchronizing clock for HTTPS certificate validation...");
-  configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
-  const unsigned long startedAt = millis();
-
-  while (millis() - startedAt < NTP_TIMEOUT_MS) {
-    if (time(nullptr) > 1704067200) {
-      Serial.println("Clock synchronized.");
-      return true;
-    }
-    delay(250);
-  }
-
-  Serial.println("Clock synchronization failed; HTTPS requests will wait.");
-  return false;
-}
+unsigned long wakeHeardAt = 0;
+unsigned long offlineCommandSince = 0;
+String conversationId;
+unsigned long conversationUsedAt = 0;
 
 // HTTPS needs a valid clock to check the certificate; a LAN http:// server
 // does not.
@@ -105,17 +82,32 @@ bool backendReady() {
   return WiFi.status() == WL_CONNECTED && (clockReady || !backendUsesTls());
 }
 
-bool sendTestMessage() {
+bool serverOnline() {
+  return backendReady() && serverReachable;
+}
+
+// Any HTTP answer means the server was reached; a negative code (no
+// connection, DNS failure, timeout) means it was not.
+void noteServerResult(int statusCode) {
+  const bool reached = statusCode > 0;
+  if (reached != serverReachable) {
+    Serial.println(reached ? "Server reachable: questions are answered again."
+                           : "Server unreachable: offline, only light commands work.");
+  }
+  serverReachable = reached;
+}
+
+int sendTestMessage() {
   JsonDocument document;
   document["device_id"] = DEVICE_ID;
   document["message"] = "Hello from ESP32";
 
   String payload;
   serializeJson(document, payload);
-  return postJson("/api/v1/devices/test-message", payload) == 200;
+  return postJson("/api/v1/devices/test-message", payload);
 }
 
-void sendHeartbeat() {
+int sendHeartbeat() {
   JsonDocument document;
   document["device_id"] = DEVICE_ID;
   document["firmware_version"] = FIRMWARE_VERSION;
@@ -124,12 +116,66 @@ void sendHeartbeat() {
 
   String payload;
   serializeJson(document, payload);
-  postJson("/api/v1/devices/heartbeat", payload);
+  return postJson("/api/v1/devices/heartbeat", payload);
+}
+
+// Never blocks for long: Wi-Fi reconnects in the background, the clock is set
+// by SNTP in the background, and requests use short connect timeouts.
+void maintainNetwork() {
+  const unsigned long now = millis();
+  if (WiFi.status() != WL_CONNECTED) {
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      Serial.println("Wi-Fi lost; reconnecting in the background.");
+      noteServerResult(-1);
+    }
+    if (!wifiStarted || now - lastWifiAttempt >= WIFI_RETRY_MS) {
+      if (!wifiStarted) {
+        Serial.printf("Connecting to Wi-Fi: %s\n", WIFI_SSID);
+      }
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+      wifiStarted = true;
+      lastWifiAttempt = now;
+    }
+    return;
+  }
+
+  if (!wifiWasConnected) {
+    wifiWasConnected = true;
+    heartbeatAttempted = false;
+    Serial.print("Wi-Fi connected. IP address: ");
+    Serial.println(WiFi.localIP());
+    if (!clockStarted) {
+      clockStarted = true;
+      configTime(0, 0, "pool.ntp.org", "time.cloudflare.com");
+    }
+  }
+  if (!clockReady && time(nullptr) > CLOCK_VALID_AFTER) {
+    clockReady = true;
+    Serial.println("Clock synchronized.");
+  }
+  if (!backendReady()) {
+    return;
+  }
+
+  if (!testMessageSent && (!testAttempted || now - lastTestAttempt >= HTTP_RETRY_MS)) {
+    testAttempted = true;
+    lastTestAttempt = now;
+    const int statusCode = sendTestMessage();
+    noteServerResult(statusCode);
+    testMessageSent = statusCode == 200;
+  }
+  if (!heartbeatAttempted || millis() - lastHeartbeat >= HEARTBEAT_INTERVAL_MS) {
+    heartbeatAttempted = true;
+    lastHeartbeat = millis();
+    noteServerResult(sendHeartbeat());
+  }
 }
 
 void printHelp() {
   Serial.println("Commands:");
   Serial.println("  t  listening with the ESP32 mic on/off (on at boot)");
+  Serial.println("  n  forget the conversation (the next question starts a new one)");
   Serial.printf("  a  wake word on/off (on: say \"%s\" first; off: every utterance is answered)\n",
                 WAKE_WORD_NAME);
   Serial.println("  d  send each recording to the PC as audio (use tools/listen_monitor.py)");
@@ -155,28 +201,34 @@ void printListeningState() {
   } else if (assistantAwake) {
     Serial.println("Awake: ask anything. Say \"go to sleep\" when you are done.");
   } else {
-    Serial.printf("Sleeping: say \"%s\" to wake me.\n", WAKE_WORD_NAME);
+    Serial.printf("Sleeping: say \"%s\" to wake me%s.\n", WAKE_WORD_NAME,
+                  speechReady() ? " (heard on the board; nothing is sent until then)" : "");
   }
 }
 
 void wakeUp() {
   assistantAwake = true;
   lastQuestionAt = millis();
+  ledSetMode(LedMode::Awake);
   printListeningState();
+  // No flush here: the rest of "Alexa, what time is it?" is being recorded.
   speakerBeep(1000, 120);
 }
 
 void goToSleep(const char* reason) {
   assistantAwake = false;
+  ledSetMode(LedMode::Asleep);
   Serial.printf("Going to sleep (%s).\n", reason);
   printListeningState();
-  speakerBeep(500, 150);
+  playPrompt(Prompt::Sleep);
+  listenFlush();
 }
 
 void startListening() {
   meterEnabled = false;
   if (listenStart()) {
     assistantAwake = false;
+    ledSetMode(LedMode::Asleep);
     printListeningState();
   }
 }
@@ -184,28 +236,75 @@ void startListening() {
 // A recognized device command is executed locally instead of playing the
 // language model's reply, which knows nothing about the relays.
 void actOnReply(const TurnResult& result) {
-  if (handleVoiceCommand(result.recognizedText) == VoiceCommandResult::None &&
-      result.audioPath.length() > 0) {
-    playReplyAudio(result.audioPath, stopRequested);
+  const VoiceCommandResult command = handleVoiceCommand(result.recognizedText);
+  if (command == VoiceCommandResult::Executed) {
+    ledFlashCommand();
+  } else if (command == VoiceCommandResult::None && result.audioPath.length() > 0) {
+    // The recognizer pauses for the download (HTTPS is slow while it runs)
+    // and listens again during playback, so "Alexa" can interrupt the reply.
+    speechPause();
+    playReplyAudio(result.audioPath, stopRequested, speechResume);
+    speechResume();
   }
+}
+
+// The conversation the next question continues ("" = a new one).
+const String& currentConversation() {
+  if (conversationId.length() > 0 && millis() - conversationUsedAt >= CONVERSATION_MEMORY_MS) {
+    conversationId = "";
+    Serial.println("Conversation forgotten (5 minutes without a question).");
+  }
+  return conversationId;
+}
+
+// Sends a question, continuing the conversation; starts a new one if the
+// server has forgotten it.
+int sendQuestion(const int16_t* pcm, size_t sampleCount, TurnResult* result, WakeWord wakeWord) {
+  const size_t bytes = sampleCount * sizeof(int16_t);
+  ledSetMode(LedMode::Thinking);
+  speechPause();  // nothing to hear while waiting, and HTTPS is faster
+  int statusCode = postAssistantTurn(pcm, bytes, result, wakeWord, currentConversation());
+  if (statusCode == 404 && conversationId.length() > 0) {
+    conversationId = "";
+    statusCode = postAssistantTurn(pcm, bytes, result, wakeWord);
+  }
+  speechResume();
+  ledSetMode(assistantAwake ? LedMode::Awake : LedMode::Asleep);
+  noteServerResult(statusCode);
+  if (statusCode == 200 && result->sessionId.length() > 0) {
+    conversationId = result->sessionId;
+    conversationUsedAt = millis();
+  }
+  return statusCode;
 }
 
 void sendTurnAndPlayReply(const int16_t* pcm, size_t sampleCount) {
   TurnResult result;
-  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result) == 200) {
+  if (sendQuestion(pcm, sampleCount, &result, WakeWord::Off) == 200) {
     actOnReply(result);
   }
 }
 
 // One utterance from hands-free listening, handled by the sleep/awake state.
+// With the on-board wake word, only utterances after it get here; the
+// server-side check (Required) is the fallback without the speech models.
 void answerUtterance(const int16_t* pcm, size_t sampleCount) {
   WakeWord wakeWord = WakeWord::Off;
   if (wakeWordEnabled) {
-    wakeWord = assistantAwake ? WakeWord::Optional : WakeWord::Required;
+    wakeWord = assistantAwake || speechReady() ? WakeWord::Optional : WakeWord::Required;
   }
   TurnResult result;
-  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result, wakeWord) != 200 ||
-      result.status == "no_wake_word") {
+  const int statusCode = sendQuestion(pcm, sampleCount, &result, wakeWord);
+  if (statusCode <= 0) {
+    playPrompt(Prompt::ServerUnreachable);
+    if (assistantAwake) {
+      assistantAwake = false;  // say the wake word again for the offline commands
+      ledSetMode(LedMode::Asleep);
+      printListeningState();
+    }
+    return;
+  }
+  if (statusCode != 200 || result.status == "no_wake_word") {
     return;
   }
   if (result.status == "wake_word_only") {
@@ -231,9 +330,12 @@ String readCommandLine() {
   return line;
 }
 
-// An "S" waiting on the serial port stops the reply that is playing, so the
-// PC can interrupt the assistant when the user asks something new.
+// The wake word, or an "S" waiting on the serial port (sent by the PC client),
+// stops the reply that is playing so the user can ask something new.
 bool stopRequested() {
+  if (speechWakePending()) {
+    return true;
+  }
   if (Serial.available() > 0 && Serial.peek() == 'S') {
     Serial.read();
     return true;
@@ -290,16 +392,111 @@ void recordAndReport(RecordAction action) {
 }
 
 void handleUtterance(const int16_t* pcm, size_t sampleCount) {
+  const unsigned long durationMs = sampleCount * 1000UL / MIC_SAMPLE_RATE_HZ;
+  if (speechReady() && wakeWordEnabled) {
+    if (awaitingOfflineCommand) {
+      return;  // the on-board recognizer is handling it
+    }
+    if (!assistantAwake) {
+      Serial.printf("Heard %.1f s of speech while asleep: not sent.\n", durationMs / 1000.0f);
+      return;
+    }
+    if (durationMs < WAKE_ONLY_MAX_MS && millis() - wakeHeardAt < durationMs + 1000) {
+      Serial.println("Listening for your question...");
+      return;
+    }
+  }
+
   printAudioStats("Heard:", computeAudioStats(pcm, sampleCount));
   if (sendRecordingsToPc) {
     dumpPcmToSerial(pcm, sampleCount * sizeof(int16_t));
   }
-  if (!backendReady()) {
-    Serial.println("Not sent: waiting for Wi-Fi (and clock sync for HTTPS).");
+  if (!serverOnline()) {
+    Serial.println("Not sent: offline (no Wi-Fi, no clock for HTTPS, or the server is unreachable).");
+    playPrompt(Prompt::Offline);
+    listenFlush();
     return;
   }
   answerUtterance(pcm, sampleCount);
+  listenFlush();  // drop the reply's own sound and the audio buffered meanwhile
   Serial.println("Listening...");
+}
+
+void onWakeWord() {
+  wakeHeardAt = millis();
+  if (!wakeWordEnabled) {
+    return;
+  }
+  if (awaitingOfflineCommand || (!serverOnline() && !assistantAwake)) {
+    // speech.cpp already switched to the light commands.
+    if (!awaitingOfflineCommand) {
+      offlineCommandSince = millis();
+    }
+    awaitingOfflineCommand = true;
+    ledSetMode(LedMode::Awake);
+    Serial.println("Wake word heard. Offline: say a light command (\"turn on the light\").");
+    return;
+  }
+  Serial.println("Wake word heard.");
+  if (assistantAwake) {
+    lastQuestionAt = millis();  // also stops a reply that is playing
+  } else {
+    wakeUp();
+  }
+}
+
+void finishOfflineCommand() {
+  awaitingOfflineCommand = false;
+  speechListenForWakeWord();
+  ledSetMode(LedMode::Asleep);
+  listenFlush();
+}
+
+void onOfflineCommand(SpeechCommand command) {
+  switch (command) {
+    case SpeechCommand::LightOn:
+    case SpeechCommand::LightOff:
+      Serial.println("Offline command heard on the board.");
+      ledFlashCommand();
+      switchLight(command == SpeechCommand::LightOn);
+      break;
+    case SpeechCommand::Sleep:
+      Serial.println("Going to sleep (you asked).");
+      playPrompt(Prompt::Sleep);
+      break;
+    default:
+      break;
+  }
+  finishOfflineCommand();
+}
+
+void handleSpeechEvents() {
+  if (!speechReady()) {
+    return;
+  }
+  speechSetCommandsOnWake(wakeWordEnabled && !serverOnline() && !assistantAwake);
+  if (speechTakeWake()) {
+    onWakeWord();
+  }
+  bool timedOut = false;
+  const SpeechCommand command = speechTakeCommand(&timedOut);
+  if (command != SpeechCommand::None) {
+    onOfflineCommand(command);
+  } else if (awaitingOfflineCommand &&
+             (timedOut || millis() - offlineCommandSince >= OFFLINE_COMMAND_MAX_MS)) {
+    Serial.println("No light command heard. Offline, questions can't be answered.");
+    playPrompt(Prompt::Offline);
+    finishOfflineCommand();
+  }
+}
+
+// Diagnostics that read the microphone directly stop the on-board recognizer
+// meanwhile (both cannot read it at once).
+void withMicrophone(void (*action)()) {
+  speechPause();
+  action();
+  speechResume();
+  listenFlush();
 }
 
 void changeGain(int shiftDelta) {
@@ -322,6 +519,10 @@ void handleSerialCommands() {
           startListening();
         }
         break;
+      case 'n':
+        conversationId = "";
+        Serial.println("Conversation forgotten.");
+        break;
       case 'a':
         wakeWordEnabled = !wakeWordEnabled;
         assistantAwake = false;
@@ -333,25 +534,30 @@ void handleSerialCommands() {
           listenStop();
         }
         meterEnabled = !meterEnabled;
+        if (meterEnabled) {
+          speechPause();
+        } else {
+          speechResume();
+        }
         Serial.printf("Level meter %s.\n", meterEnabled ? "on" : "off");
         break;
       case 'r':
-        recordAndReport(RecordAction::StatsOnly);
+        withMicrophone([] { recordAndReport(RecordAction::StatsOnly); });
         break;
       case 's':
-        recordAndReport(RecordAction::Upload);
+        withMicrophone([] { recordAndReport(RecordAction::Upload); });
         break;
       case 'w':
-        recordAndReport(RecordAction::DumpToSerial);
+        withMicrophone([] { recordAndReport(RecordAction::DumpToSerial); });
         break;
       case 'x':
-        micPrintRawFrames(64);
+        withMicrophone([] { micPrintRawFrames(64); });
         break;
       case 'p':
-        micSwapClockPins();
+        withMicrophone([] { micSwapClockPins(); });
         break;
       case 'l':
-        micToggleSlot();
+        withMicrophone([] { micToggleSlot(); });
         break;
       case '+':
         changeGain(-1);
@@ -375,7 +581,9 @@ void handleSerialCommands() {
         relayContactTest();
         break;
       case 'V':
-        handleVoiceCommand(readCommandLine());
+        if (handleVoiceCommand(readCommandLine()) == VoiceCommandResult::Executed) {
+          ledFlashCommand();
+        }
         break;
       case 'h':
       case '?':
@@ -419,14 +627,18 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
 
+  ledSetMode(LedMode::Asleep);
   printHelp();
   if (micBegin()) {
+    speechBegin();
     startListening();
   }
 }
 
 void loop() {
   handleSerialCommands();
+  handleSpeechEvents();
+  ledUpdate(!serverOnline());
 
   // The meter and listening read audio continuously, which paces the loop, so
   // both skip the idle delay below (it would drop audio).
@@ -450,48 +662,12 @@ void loop() {
     }
   }
 
-  unsigned long now = millis();
-  if (WiFi.status() != WL_CONNECTED) {
-    clockReady = false;
-    if (!wifiAttempted || now - lastWifiAttempt >= WIFI_RETRY_MS) {
-   wifiAttempted = true;
-      const bool connected = connectToWifi();
-      lastWifiAttempt = millis();
-      if (connected) {
-        clockAttempted = false;
-      }
-    }
-    if (!streamingAudio) {
-      delay(100);
-    }
-    return;
-  }
-
-  now = millis();
-  if (!clockReady &&
-      (!clockAttempted || now - lastClockAttempt >= CLOCK_RETRY_MS)) {
-    clockAttempted = true;
-    lastClockAttempt = now;
-    clockReady = synchronizeClock();
-    now = millis();
-  }
-
-  if (backendReady() && !testMessageSent &&
-      (!testAttempted || now - lastTestAttempt >= HTTP_RETRY_MS)) {
-    testAttempted = true;
-    lastTestAttempt = now;
-    testMessageSent = sendTestMessage();
-  }
-
-  now = millis();
-  if (backendReady() &&
-      (!heartbeatAttempted || now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS)) {
-    heartbeatAttempted = true;
-    lastHeartbeat = now;
-    sendHeartbeat();
+  // Keep the offline command window responsive.
+  if (!awaitingOfflineCommand) {
+    maintainNetwork();
   }
 
   if (!streamingAudio) {
-    delay(100);
+    delay(20);
   }
 }

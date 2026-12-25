@@ -6,6 +6,12 @@ on the laptop itself. openWakeWord ships ready-made models such as "Alexa", but
 not "Hi Neura", so that one has to be trained once. Until it exists, the client
 uses "Alexa".
 
+This applies to the laptop client only. The ESP32 firmware detects "Alexa" on
+the board with Espressif's WakeNet, which runs only models Espressif trains
+(their wake-word customization service); an openWakeWord model can't be loaded
+there. The server also accepts "Hi Neura" in a transcript, so the board's
+server-side fallback (`X-Wake-Word: required`) understands both.
+
 You do this once. It takes about an hour, most of it waiting.
 
 ## What you need

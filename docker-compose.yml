@@ -23,7 +23,7 @@ services:
       ROOM_ASSISTANT_WHISPER_TIMEOUT_SECONDS: "60"
       ROOM_ASSISTANT_LLM_BASE_URL: http://llm:8080
       ROOM_ASSISTANT_LLM_TIMEOUT_SECONDS: "30"
-      ROOM_ASSISTANT_PIPER_MODEL_PATH: /app/models/en_US-libritts-high.onnx
+      ROOM_ASSISTANT_PIPER_MODEL_PATH: /app/models/en_US-lessac-medium.onnx
       ROOM_ASSISTANT_PIPER_TIMEOUT_SECONDS: "60"
     ports:
       - "127.0.0.1:8088:8000"

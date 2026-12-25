@@ -10,6 +10,9 @@
 
 namespace {
 
+// Let's Encrypt roots: ISRG Root X1 (RSA, SHA-256 fingerprint 96:BC:EC:06...)
+// and ISRG Root X2 (ECDSA, 69:72:9B:8E...). The server's chain (YE1 -> Root YE
+// -> X2) ends at either, depending on which cross-signature it sends.
 const char* ROOT_CA = R"PEM(
 -----BEGIN CERTIFICATE-----
 MIIFazCCA1OgAwIBAgIRAIIQz7DSQONZRGPgu2OCiwAwDQYJKoZIhvcNAQELBQAw
@@ -42,9 +45,25 @@ oyi3B43njTOQ5yOf+1CceWxG1bQVs5ZufpsMljq4Ui0/1lvh+wjChP4kqKOJ2qxq
 mRGunUHBcnWEvgJBQl9nJEiU0Zsnvgc/ubhPgXRR4Xq37Z0j4r7g1SgEEzwxA57d
 emyPxgcYxn/eR44/KJ4EBs+lVDR3veyJm+kXQ99b21/+jh5Xos1AnX5iItreGCc=
 -----END CERTIFICATE-----
+-----BEGIN CERTIFICATE-----
+MIICGzCCAaGgAwIBAgIQQdKd0XLq7qeAwSxs6S+HUjAKBggqhkjOPQQDAzBPMQsw
+CQYDVQQGEwJVUzEpMCcGA1UEChMgSW50ZXJuZXQgU2VjdXJpdHkgUmVzZWFyY2gg
+R3JvdXAxFTATBgNVBAMTDElTUkcgUm9vdCBYMjAeFw0yMDA5MDQwMDAwMDBaFw00
+MDA5MTcxNjAwMDBaME8xCzAJBgNVBAYTAlVTMSkwJwYDVQQKEyBJbnRlcm5ldCBT
+ZWN1cml0eSBSZXNlYXJjaCBHcm91cDEVMBMGA1UEAxMMSVNSRyBSb290IFgyMHYw
+EAYHKoZIzj0CAQYFK4EEACIDYgAEzZvVn4CDCuwJSvMWSj5cz3es3mcFDR0HttwW
++1qLFNvicWDEukWVEYmO6gbf9yoWHKS5xcUy4APgHoIYOIvXRdgKam7mAHf7AlF9
+ItgKbppbd9/w+kHsOdx1ymgHDB/qo0IwQDAOBgNVHQ8BAf8EBAMCAQYwDwYDVR0T
+AQH/BAUwAwEB/zAdBgNVHQ4EFgQUfEKWrt5LSDv6kviejM9ti6lyN5UwCgYIKoZI
+zj0EAwMDaAAwZQIwe3lORlCEwkSHRhtFcP9Ymd70/aTSVaYgLXTWNLxBo1BfASdW
+tL4ndQavEi51mI38AjEAi/V3bNTIZargCyzuFJ0nN6T5U6VR5CmD1/iQMVtCnwr1
+/q4AaOeMSQ+2b1tbFfLn
+-----END CERTIFICATE-----
 )PEM";
 
 constexpr uint16_t JSON_TIMEOUT_MS = 8000;
+// Short, so an unreachable server (internet down) blocks the board briefly.
+constexpr int32_t JSON_CONNECT_TIMEOUT_MS = 4000;
 constexpr int32_t TURN_CONNECT_TIMEOUT_MS = 10000;
 // HTTPClient::setTimeout takes a uint16_t, so 65 s is the longest wait for the
 // server to transcribe, generate and synthesize a reply.
@@ -104,6 +123,12 @@ void printTurnFailure(int statusCode, const String& body) {
     case 401:
       Serial.println("401: device ID or token does not match the server .env.");
       break;
+    case 404:
+      Serial.println("404: the conversation expired on the server.");
+      break;
+    case 409:
+      Serial.println("409: replaced by a newer question from this device.");
+      break;
     case 413:
       Serial.println("413: recording is over the 960,000-byte limit.");
       break;
@@ -140,6 +165,7 @@ void printTurnSuccess(const String& body, TurnResult* result) {
   }
 
   result->status = document["processing_status"] | "";
+  result->sessionId = document["session_id"] | "";
   result->recognizedText = document["recognized_text"] | "";
   result->audioPath = document["audio"]["url"] | "";
 
@@ -271,6 +297,7 @@ int postJson(const char* path, const String& payload) {
   }
 
   HTTPClient& http = request.http;
+  http.setConnectTimeout(JSON_CONNECT_TIMEOUT_MS);
   http.setTimeout(JSON_TIMEOUT_MS);
   http.addHeader("Authorization", String("Bearer ") + DEVICE_TOKEN);
   http.addHeader("Content-Type", "application/json");
@@ -290,7 +317,7 @@ int postJson(const char* path, const String& payload) {
 }
 
 int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result,
-                      WakeWord wakeWord) {
+                      WakeWord wakeWord, const String& sessionId) {
   TurnResult ignored;
   if (result == nullptr) {
     result = &ignored;
@@ -308,6 +335,9 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result,
   http.addHeader("Content-Type", "application/octet-stream");
   if (const char* mode = wakeWordHeader(wakeWord)) {
     http.addHeader("X-Wake-Word", mode);
+  }
+  if (sessionId.length() > 0) {
+    http.addHeader("X-Session-ID", sessionId);
   }
 
   Serial.printf("Uploading %u bytes to /api/v1/assistant/turn...\n",
@@ -337,7 +367,7 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result,
   return statusCode;
 }
 
-bool playReplyAudio(const String& path, StopCheck shouldStop) {
+bool playReplyAudio(const String& path, StopCheck shouldStop, void (*onPlaybackStart)()) {
   if (!path.startsWith("/api/v1/assistant/turns/")) {
     Serial.println("Playback failed: not an assistant audio path.");
     return false;
@@ -378,6 +408,9 @@ bool playReplyAudio(const String& path, StopCheck shouldStop) {
                   static_cast<float>(samples) / info.sampleRateHz,
                   static_cast<unsigned long>(info.sampleRateHz), static_cast<unsigned>(length),
                   millis() - startedAt);
+    if (onPlaybackStart != nullptr) {
+      onPlaybackStart();
+    }
     const PlayResult result = speakerPlay(reinterpret_cast<const int16_t*>(wav + info.dataOffset),
                                           samples, info.sampleRateHz, shouldStop);
     free(wav);

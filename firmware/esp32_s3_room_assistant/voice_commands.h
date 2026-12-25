@@ -13,9 +13,13 @@
 enum class VoiceCommandResult { None, Executed, Ambiguous };
 
 // Parses `text`; if it is a command, switches the relays and plays a
-// confirmation beep. Prints exactly one of "Command executed: ...",
+// spoken confirmation. Prints exactly one of "Command executed: ...",
 // "Ambiguous command: ..." or "No voice command." so callers can tell.
 VoiceCommandResult handleVoiceCommand(const String& text);
+
+// Switches the light relay, prints "Command executed: Light ON/OFF" and says
+// "Light on/off". Used by the text commands above and the offline commands.
+void switchLight(bool on);
 
 // True for a fixed sleep phrase such as "go to sleep", "stop listening",
 // "goodbye" or "good night". Questions and negations ("why do you sleep?",
