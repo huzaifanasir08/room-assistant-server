@@ -1,9 +1,12 @@
 # Room Assistant Server
 
-The backend provides health, authenticated device heartbeat and test-message
-routes, raw audio upload, and an authenticated speech-to-speech assistant turn.
-The assistant runs local CPU-based speech recognition, conversation, and speech
-generation. It does not control devices or call external AI services.
+The backend provides health, authenticated device heartbeat, sync and
+test-message routes, raw audio upload, an authenticated speech-to-speech
+assistant turn, and a password-protected web control panel. The assistant runs
+local CPU-based speech recognition, conversation, and speech generation. It
+does not control devices or call external AI services: the board switches
+its relays itself, from a fixed allow-list of voice commands or from the
+panel's buttons.
 
 ## Architecture and privacy
 
@@ -78,11 +81,37 @@ project's API service. Update the device's private credentials separately.
 - `POST /api/v1/devices/heartbeat`
 - `POST /api/v1/devices/test-message`
 - `POST /api/v1/audio/chunk`
+- `POST /api/v1/devices/sync` (below)
+- the web panel's routes (see [Web control panel](#web-control-panel))
 
 The audio chunk route accepts non-empty, even-length raw 16 kHz mono signed
 16-bit little-endian PCM with `Content-Type: application/octet-stream`, up to
 64 KiB. It only validates and acknowledges a chunk; it does not assemble chunks
 or perform speech recognition.
+
+### Device sync
+
+`POST /api/v1/devices/sync` (device token, like the heartbeat) is what
+firmware 0.12.0 sends every 2 seconds instead of the heartbeat. It reports the
+board's state and returns the commands queued from the web panel:
+
+```json
+{"device_id": "room-esp32-01", "firmware_version": "0.12.0",
+ "uptime_seconds": 120, "wifi_rssi": -58,
+ "relays": {"wall": false, "roof": true, "fan": false, "socket": false},
+ "volume": 50, "awake": false, "applied_command_id": 0}
+```
+
+The answer is `{"commands": [...], "server_time": "..."}`, each command
+`{"id", "kind": "relay", "relay": "fan", "on": true}` or
+`{"id", "kind": "volume", "value": 30}`. A command is sent again in every
+sync until the board reports an `applied_command_id` at least as large. Ids
+start at the server's start time in milliseconds, so they keep growing across
+restarts. The state and the queue are kept in memory only (the API runs one
+worker): after a restart the board reports again within 2 seconds, and
+commands that were still waiting are dropped. A newer command for the same
+relay, or a newer volume, replaces a waiting one, so the queue holds at most
+five.
 
 ### Assistant turn
 
@@ -249,7 +278,7 @@ curl --fail https://assistant.huzaifanasir.dev/health
 
 The firmware in
 [firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
-(v0.11.0) runs on its own once powered (a USB phone charger is enough): it
+(v0.12.0) runs on its own once powered (a USB phone charger is enough): it
 listens with the INMP441 from boot, talks to the server over HTTPS, and
 switches four devices (wall light, roof light, fan, socket), also when the
 internet is down.
@@ -336,9 +365,9 @@ How it works:
   A combination such as "turn on the fan and the socket" needs the server:
   offline the board carries out the part it heard and says it ("Fan on."),
   so say "turn on the socket" next. The board counts as offline when Wi-Fi is down, the clock
-  isn't set yet (HTTPS needs it), or the last request got no answer; heartbeats
-  every 30 seconds bring it back online. Wi-Fi reconnects, the clock sync, the
-  heartbeat and reopening a dropped server connection (a new TLS handshake
+  isn't set yet (HTTPS needs it), or the last request got no answer; a sync every
+  10 seconds while it is unreachable brings it back online. Wi-Fi reconnects,
+  the clock sync, the sync and reopening a dropped server connection (a new TLS handshake
   takes 4-6 s) all run in a background task, so neither a dead router nor a
   slow handshake keeps the board from hearing commands.
 - **Spoken offline replies.** The ESP32 has no English text-to-speech, so the
@@ -356,8 +385,9 @@ How it works:
   reply comes back as 16 kHz ADPCM (`X-Reply-Audio: ima-adpcm`, about 8 KB per
   second of speech, a sixth of the PCM WAV), playback starts once 1 s of it
   is buffered instead of after the whole download, and all requests share one
-  kept-open HTTPS connection (no new TLS handshake per request; the heartbeat
-  every 30 s keeps it under Nginx's 75 s idle limit). Against an older server
+  kept-open HTTPS connection (no new TLS handshake per request; the sync every
+  2 s keeps it open). A question that ends while a sync is on the connection
+  waits for it, at most about 0.5 s. Against an older server
   that refuses ADPCM (415) it falls back to PCM. Measured on the VPS:
   "Alexa, what is the capital of France?" is answered 5.2 s after the
   question ends and the voice starts 0.4 s later (it was 17-20 s in v0.9.0);
@@ -409,7 +439,8 @@ over USB), prints the device output, and saves each utterance as a WAV in a
 server still never stores audio.
 After a successful turn it downloads the reply WAV
 (`GET /api/v1/assistant/turns/{turn_id}/audio`) and plays it on the MAX98357A
-speaker; `b` plays a test beep, `P<audio path>` plays a given reply (used by
+speaker; `b` plays a test beep, `v<0-100>` sets the speaker volume in percent
+(saved in flash, default 50; `v` alone prints it), `P<audio path>` plays a given reply (used by
 the laptop client below), and `S` stops the reply that is playing. At boot the
 firmware prints why it last restarted (for example a brownout, which means the
 supply voltage dipped). HTTPS certificate validation stays
@@ -418,7 +449,8 @@ allowed only when `secrets.h` defines `ALLOW_INSECURE_LAN_HTTP`.
 The turn request waits up to 65 seconds for the reply (the `HTTPClient` maximum).
 
 Relay control runs entirely on the ESP32. The language model never switches
-anything: after each turn the firmware checks the recognized text against a
+anything; the web panel's buttons queue fixed commands (a relay name and
+on/off) that the board carries out. For voice, after each turn the firmware checks the recognized text against a
 fixed allow-list ([voice_commands.h](firmware/esp32_s3_room_assistant/voice_commands.h)).
 It needs a command verb ("turn", "switch", ...) or only command words
 ("fan and socket on"), a device from the table above and "on" or "off". The
@@ -462,6 +494,58 @@ IDE board settings: ESP32S3 Dev Module, Flash Size 16MB, PSRAM "OPI PSRAM", USB
 CDC On Boot "Enabled", Partition Scheme "ESP SR 16M". Without the laptop, power
 the board from a USB phone charger; the amplifier's VIN and the relay board's
 VCC need 5 V from that charger too (shared GND).
+
+## Web control panel
+
+`https://assistant.huzaifanasir.dev/panel` switches the four devices, sets the
+speaker volume and shows whether the board is online, from a phone or a
+computer, anywhere. The server can't reach the board, so the page queues
+commands and the board picks them up in its next sync: a switch takes effect
+within about 2-3 seconds, and the page shows "Turning on…" until the board
+reports the new state.
+
+- **Online/offline.** The board counts as online while it has synced in the
+  last 8 seconds. The page shows when it was last seen, the Wi-Fi signal,
+  whether the assistant is awake, the uptime and the firmware version.
+  Offline, the buttons still work: the commands wait and run when the board
+  is back (unless the server restarted meanwhile).
+- **Volume.** The slider sets 0-100 %, saved on the board. 50 % is the old
+  fixed level; above that, power the amplifier from the phone charger's 5 V,
+  not the ESP32's, or a loud reply can pull the supply down and reset the
+  board.
+- **Voice and panel together.** Both switch the same relays, on the board's
+  main loop, so they never collide; the page shows a voice command's effect
+  within 2 seconds.
+
+Setting the password, once, on the VPS (the script asks for it twice, at
+least 10 characters, and stores only an scrypt hash plus a random session
+secret in `.env`; the password itself is never written or printed):
+
+```sh
+cd /root/room-assistant-server
+python3 scripts/panel_password.py .env
+docker compose up -d --no-deps api
+```
+
+Run it again to change the password; that also logs out every browser.
+Until it has been run, the page explains this and the panel's API answers 503.
+
+Security: the login sets an `HttpOnly; Secure; SameSite=Strict` session cookie
+signed with HMAC-SHA256, valid for 7 days. After 5 wrong passwords in 10
+minutes logins are locked for 10 minutes, and Nginx also limits each address
+to 10 login attempts a minute. Every change needs the `X-Panel-Request: 1`
+header, which another site's page can't send (there is no CORS), and the page
+is served with a strict Content-Security-Policy, `frame-ancestors 'none'` and
+`no-store`. The password is never logged.
+
+| Route | Does |
+|---|---|
+| `GET /panel` | the page |
+| `POST /api/v1/panel/login` `{"password"}` | sets the cookie (204); 401 wrong password, 429 locked |
+| `POST /api/v1/panel/logout` | clears the cookie |
+| `GET /api/v1/panel/status` | online, last seen, Wi-Fi, awake, uptime, firmware, relays, volume, pending commands |
+| `POST /api/v1/panel/relays` `{"relay": "wall\|roof\|fan\|socket\|all", "on"}` | queues the switch (202) |
+| `POST /api/v1/panel/volume` `{"value": 0-100}` | queues the volume (202) |
 
 ## Local development
 

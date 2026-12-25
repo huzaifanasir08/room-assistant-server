@@ -19,6 +19,10 @@ class Settings(BaseSettings):
     llm_timeout_seconds: int = 30
     piper_model_path: str = "/app/models/en_US-libritts-high.onnx"
     piper_timeout_seconds: int = 60
+    # Web panel (scripts/panel_password.py writes both); without them the
+    # panel's routes answer 503.
+    panel_password_hash: SecretStr | None = None
+    panel_session_secret: SecretStr | None = None
 
     model_config = SettingsConfigDict(
         env_prefix="ROOM_ASSISTANT_",

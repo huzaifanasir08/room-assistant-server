@@ -9,6 +9,7 @@ from app.api.routes.assistant import router as assistant_router
 from app.api.routes.audio import router as audio_router
 from app.api.routes.devices import router as devices_router
 from app.api.routes.health import router as health_router
+from app.api.routes.panel import router as panel_router
 from app.config import get_settings
 from app.core.logging import configure_logging
 from app.services.assistant import preload_voice
@@ -32,3 +33,4 @@ app.include_router(health_router)
 app.include_router(devices_router)
 app.include_router(audio_router)
 app.include_router(assistant_router)
+app.include_router(panel_router)

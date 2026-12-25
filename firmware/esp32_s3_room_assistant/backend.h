@@ -20,7 +20,10 @@ constexpr int BACKEND_BUSY = 0;
 // POSTs a JSON body and prints the response. Returns the HTTP status code or a
 // negative HTTPClient error. Requests share one connection and run one at a
 // time; with waitForConnection false, returns BACKEND_BUSY instead of waiting.
-int postJson(const char* path, const String& payload, bool waitForConnection = true);
+// `response`, if given, receives a 200 response's body; `quiet` leaves a 200
+// unprinted (errors are always printed).
+int postJson(const char* path, const String& payload, bool waitForConnection = true,
+             String* response = nullptr, bool quiet = false);
 
 // POSTs one complete utterance (16 kHz mono s16le PCM, no WAV header) to
 // /api/v1/assistant/turn, IMA ADPCM-encoded (a quarter of the size; plain PCM

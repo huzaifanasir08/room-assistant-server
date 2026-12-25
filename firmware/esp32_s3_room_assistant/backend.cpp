@@ -378,7 +378,8 @@ bool backendConnected() {
   return guard.held() && activeClient().connected();
 }
 
-int postJson(const char* path, const String& payload, bool waitForConnection) {
+int postJson(const char* path, const String& payload, bool waitForConnection, String* response,
+             bool quiet) {
   ConnectionGuard guard(waitForConnection ? portMAX_DELAY : 0);
   if (!guard.held()) {
     return BACKEND_BUSY;
@@ -405,9 +406,14 @@ int postJson(const char* path, const String& payload, bool waitForConnection) {
   }
 
   if (statusCode == 200) {
-    http.getString();  // read it all, so the connection can be reused
-    Serial.printf("POST %s -> 200 OK (%lu ms, %s connection)\n", path, millis() - startedAt,
-                  reusedAny ? "kept" : "new");
+    String body = http.getString();  // read it all, so the connection can be reused
+    if (!quiet) {
+      Serial.printf("POST %s -> 200 OK (%lu ms, %s connection)\n", path, millis() - startedAt,
+                    reusedAny ? "kept" : "new");
+    }
+    if (response != nullptr) {
+      *response = body;
+    }
     finishRequest();
   } else if (statusCode > 0) {
     Serial.printf("POST %s -> HTTP %d: %s\n", path, statusCode, http.getString().c_str());

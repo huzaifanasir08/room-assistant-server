@@ -7,6 +7,7 @@
 #include "backend.h"
 #include "listen.h"
 #include "mic.h"
+#include "panel_sync.h"
 #include "prompts.h"
 #include "relays.h"
 #include "secrets.h"
@@ -31,10 +32,13 @@ enum class BoardDecision {
 // Partition Scheme "ESP SR 16M (3MB APP/6MB SPIFFS/3.9MB MODEL)".
 // The speech models are flashed once with the sketch; see README.
 
-constexpr const char* FIRMWARE_VERSION = "0.11.0";
+constexpr const char* FIRMWARE_VERSION = "0.12.0";
 
 constexpr unsigned long WIFI_RETRY_MS = 30000;
 constexpr unsigned long HTTP_RETRY_MS = 10000;
+// The board reports its state and picks up the web panel's commands every
+// PANEL_SYNC_INTERVAL_MS (panel_sync.h); an older server without the sync
+// route gets a heartbeat this often instead.
 constexpr unsigned long HEARTBEAT_INTERVAL_MS = 30000;
 // A dropped connection (after a reply was interrupted) is reopened this soon,
 // in the background, so the next question does not wait for the handshake.
@@ -200,7 +204,7 @@ void maintainNetwork() {
   }
 }
 
-// The test message and heartbeats run in their own task, because opening a
+// The test message and syncs (or heartbeats) run in their own task, because opening a
 // new HTTPS connection takes about 6 s over the slow link to the VPS and
 // would stall listening. The task also reopens a dropped connection right
 // away, so the next question finds it ready. It never waits for the
@@ -228,13 +232,19 @@ void networkTask(void*) {
       testMessageSent = statusCode == 200;
       continue;
     }
-    const bool due = !heartbeatAttempted || now - lastHeartbeat >= HEARTBEAT_INTERVAL_MS;
+    const bool sync = panelSyncSupported();
+    const unsigned long interval = !sync              ? HEARTBEAT_INTERVAL_MS
+                                   : serverReachable ? PANEL_SYNC_INTERVAL_MS
+                                                     : HTTP_RETRY_MS;
+    const bool due =
+        !heartbeatAttempted || panelSyncWanted() || now - lastHeartbeat >= interval;
     const bool reconnect =
         serverReachable && now - lastHeartbeat >= RECONNECT_AFTER_MS && !backendConnected();
     if (!due && !reconnect) {
       continue;
     }
-    const int statusCode = sendHeartbeat(false);
+    const int statusCode =
+        sync ? panelSync(FIRMWARE_VERSION, assistantAwake) : sendHeartbeat(false);
     if (statusCode == BACKEND_BUSY) {
       continue;
     }
@@ -252,6 +262,7 @@ void printHelp() {
                 WAKE_WORD_NAME);
   Serial.println("  d  send each recording to the PC as audio (use tools/listen_monitor.py)");
   Serial.println("  b  speaker test beep");
+  Serial.println("  v<0-100>  speaker volume in % (saved; default 50; v alone prints it)");
   Serial.println("  c <wall|roof|fan|socket> <on|off|toggle>   c all <on|off>   c status   c polarity <low|high>");
   Serial.println("  k  contact test: is the wire on GPIO15 connected to GND? (find NO/NC)");
   Serial.println("  V<text>  treat text as recognized speech (e.g. Vturn on the fan and the socket)");
@@ -881,6 +892,19 @@ void handleSerialCommands() {
       case 'b':
         Serial.println(speakerBeep(1000, 500) ? "Beep done." : "Beep failed.");
         break;
+      case 'v': {
+        const String value = readCommandLine();
+        if (!value.isEmpty()) {
+          const long percent = value.toInt();
+          if (!isDigit(value[0]) || percent > 100) {
+            Serial.println("Volume refused (use v0-v100).");
+            break;
+          }
+          speakerSetVolume(static_cast<uint8_t>(percent));
+        }
+        Serial.printf("Speaker volume %u%%.\n", speakerVolume());
+        break;
+      }
       case 'P':
         playRequestedReply();
         break;
@@ -969,6 +993,7 @@ void setup() {
 
   relaysPrintPins();
   speakerBegin();
+  Serial.printf("Speaker volume %u%%.\n", speakerVolume());
 
   WiFi.mode(WIFI_STA);
   WiFi.persistent(false);
@@ -1014,6 +1039,7 @@ void loop() {
   }
 
   finishCommandCheck();  // not mid-sentence (returned above while capturing)
+  panelApplyCommands();
   maintainNetwork();
 
   if (!streamingAudio) {

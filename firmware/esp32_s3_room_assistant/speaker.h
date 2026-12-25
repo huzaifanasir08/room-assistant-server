@@ -10,7 +10,14 @@ constexpr int8_t AMP_PIN_LRC = 8;
 constexpr int8_t AMP_PIN_DIN = 9;
 constexpr int8_t AMP_PIN_SD = 10;
 
-void speakerBegin();
+void speakerBegin();  // also loads the saved volume
+
+// Volume, 0-100 % of full scale; default 50. Saved in flash. Above 50 the
+// amplifier should run from the phone charger's 5 V, not the ESP32's: the
+// 4 ohm speaker can otherwise pull the supply down and reset the board.
+constexpr uint8_t SPEAKER_DEFAULT_VOLUME = 50;
+void speakerSetVolume(uint8_t percent);
+uint8_t speakerVolume();
 
 enum class PlayResult { Done, Stopped, Failed };
 

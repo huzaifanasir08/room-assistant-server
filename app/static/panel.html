@@ -1,0 +1,342 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="robots" content="noindex, nofollow">
+<title>Room Assistant</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --bg: #f4f5f7;
+    --card: #ffffff;
+    --text: #17191c;
+    --muted: #61666d;
+    --line: #e1e4e8;
+    --accent: #1f6feb;
+    --on: #1a7f37;
+    --on-bg: #e6f4ea;
+    --off-bg: #f1f2f4;
+    --warn-bg: #fff4e5;
+    --warn: #8a4b00;
+    --danger: #b42318;
+    --radius: 14px;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #0f1115;
+      --card: #181b21;
+      --text: #e8eaed;
+      --muted: #9aa0a6;
+      --line: #2a2f37;
+      --accent: #4c8dff;
+      --on: #4ac26b;
+      --on-bg: #16301f;
+      --off-bg: #20242b;
+      --warn-bg: #33270f;
+      --warn: #f0b45a;
+      --danger: #ff7b72;
+    }
+  }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0;
+    font: 16px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif;
+    background: var(--bg);
+    color: var(--text);
+    -webkit-font-smoothing: antialiased;
+  }
+  main { max-width: 640px; margin: 0 auto; padding: 20px 16px 40px; }
+  header { display: flex; align-items: center; gap: 12px; margin-bottom: 16px; }
+  h1 { font-size: 1.25rem; margin: 0; flex: 1; }
+  h2 { font-size: 0.8rem; font-weight: 600; text-transform: uppercase; letter-spacing: .06em;
+       color: var(--muted); margin: 24px 0 10px; }
+  .pill { display: inline-flex; align-items: center; gap: 6px; padding: 4px 10px; border-radius: 999px;
+          font-size: .85rem; font-weight: 600; background: var(--off-bg); color: var(--muted); }
+  .pill::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: currentColor; }
+  .pill.online { background: var(--on-bg); color: var(--on); }
+  .link { background: none; border: 0; color: var(--accent); font: inherit; cursor: pointer; padding: 4px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: var(--radius); padding: 14px 16px; }
+  .facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(130px, 1fr)); gap: 10px 16px; }
+  .fact span { display: block; font-size: .8rem; color: var(--muted); }
+  .fact b { font-weight: 600; font-variant-numeric: tabular-nums; }
+  .banner { margin-top: 12px; padding: 10px 14px; border-radius: 10px; background: var(--warn-bg);
+            color: var(--warn); font-size: .92rem; }
+  .devices { display: grid; grid-template-columns: repeat(2, 1fr); gap: 10px; }
+  .device { display: flex; flex-direction: column; align-items: flex-start; gap: 10px; min-height: 112px;
+            text-align: left; font: inherit; color: inherit; cursor: pointer; border-radius: var(--radius);
+            border: 1px solid var(--line); background: var(--card); padding: 14px;
+            transition: background-color .15s, border-color .15s, transform .1s; }
+  .device:active { transform: scale(.97); }
+  .device:focus-visible, button:focus-visible, input:focus-visible { outline: 2px solid var(--accent); outline-offset: 2px; }
+  .device svg { width: 26px; height: 26px; color: var(--muted); }
+  .device .name { font-weight: 600; }
+  .device .state { font-size: .88rem; color: var(--muted); }
+  .device[aria-checked="true"] { background: var(--on-bg); border-color: transparent; }
+  .device[aria-checked="true"] svg, .device[aria-checked="true"] .state { color: var(--on); }
+  .device.waiting .state::after { content: " …"; }
+  .row { display: flex; gap: 10px; margin-top: 10px; }
+  .btn { flex: 1; font: inherit; font-weight: 600; padding: 11px 14px; border-radius: 10px; cursor: pointer;
+         border: 1px solid var(--line); background: var(--card); color: var(--text); }
+  .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; }
+  .btn:disabled { opacity: .55; cursor: default; }
+  .volume { display: flex; align-items: center; gap: 14px; }
+  .volume input { flex: 1; accent-color: var(--accent); height: 28px; }
+  .volume output { min-width: 3.2em; text-align: right; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .hint { font-size: .85rem; color: var(--muted); margin: 8px 0 0; }
+  .error { color: var(--danger); font-size: .9rem; min-height: 1.3em; margin: 8px 0 0; }
+  form { display: grid; gap: 10px; }
+  label { font-weight: 600; font-size: .9rem; }
+  input[type=password] { font: inherit; padding: 11px 12px; border-radius: 10px; border: 1px solid var(--line);
+                         background: var(--bg); color: var(--text); }
+  code { font-size: .85rem; background: var(--off-bg); padding: 2px 6px; border-radius: 6px; word-break: break-all; }
+  [hidden] { display: none !important; }
+  @media (prefers-reduced-motion: reduce) { * { transition: none !important; } }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <h1>Room Assistant</h1>
+    <span id="pill" class="pill" hidden>Offline</span>
+    <button id="logout" class="link" type="button" hidden>Log out</button>
+  </header>
+
+  <section id="login-view" hidden>
+    <div class="card">
+      <form id="login-form">
+        <label for="password">Password</label>
+        <input id="password" type="password" autocomplete="current-password" required>
+        <button class="btn primary" type="submit">Log in</button>
+      </form>
+      <p id="login-error" class="error" role="alert"></p>
+    </div>
+  </section>
+
+  <section id="setup-view" hidden>
+    <div class="card">
+      <p style="margin-top:0"><b>The panel password isn't set yet.</b></p>
+      <p class="hint">On the server, in <code>/root/room-assistant-server</code>, run
+        <code>python3 scripts/panel_password.py .env</code>, then
+        <code>docker compose up -d --no-deps api</code>.</p>
+    </div>
+  </section>
+
+  <section id="panel-view" hidden>
+    <div class="card">
+      <div class="facts">
+        <div class="fact"><span>Last seen</span><b id="seen">–</b></div>
+        <div class="fact"><span>Wi-Fi</span><b id="wifi">–</b></div>
+        <div class="fact"><span>Assistant</span><b id="awake">–</b></div>
+        <div class="fact"><span>Up for</span><b id="uptime">–</b></div>
+        <div class="fact"><span>Firmware</span><b id="firmware">–</b></div>
+      </div>
+      <div id="offline-banner" class="banner" hidden>The board is offline. Changes are kept and
+        happen when it's back.</div>
+    </div>
+
+    <h2>Devices</h2>
+    <div id="devices" class="devices"></div>
+    <div class="row">
+      <button id="all-on" class="btn" type="button">All on</button>
+      <button id="all-off" class="btn" type="button">All off</button>
+    </div>
+    <p id="action-error" class="error" role="alert"></p>
+
+    <h2>Speaker volume</h2>
+    <div class="card">
+      <div class="volume">
+        <input id="volume" type="range" min="0" max="100" step="5" value="50" aria-label="Speaker volume">
+        <output id="volume-value" for="volume">50%</output>
+      </div>
+      <p class="hint">Above 50%, power the amplifier from the charger's 5 V, or the board may restart.</p>
+    </div>
+  </section>
+</main>
+
+<script>
+"use strict";
+const DEVICES = [
+  { id: "wall", name: "Wall light", icon: "bulb" },
+  { id: "roof", name: "Roof light", icon: "bulb" },
+  { id: "fan", name: "Fan", icon: "fan" },
+  { id: "socket", name: "Socket", icon: "plug" },
+];
+const ICONS = {
+  bulb: '<path d="M9 18h6M10 21h4M12 3a6 6 0 0 0-3.6 10.8c.8.6 1.6 1.6 1.6 2.7V17h4v-.5c0-1.1.8-2.1 1.6-2.7A6 6 0 0 0 12 3z"/>',
+  fan: '<circle cx="12" cy="12" r="1.6"/><path d="M12 10.4C11 7 12 4 14.5 4c2 0 2.5 2.6.5 4.3l-3 2.1M13.6 12c3.4-1 6.4 0 6.4 2.5 0 2-2.6 2.5-4.3.5l-2.1-3M12 13.6c1 3.4 0 6.4-2.5 6.4-2 0-2.5-2.6-.5-4.3l3-2.1M10.4 12C7 13 4 12 4 9.5c0-2 2.6-2.5 4.3-.5l2.1 3"/>',
+  plug: '<path d="M9 3v5M15 3v5M7 8h10v3a5 5 0 0 1-10 0V8zM12 16v5"/>',
+};
+const $ = (id) => document.getElementById(id);
+let lastStatus = null;
+let volumeDragging = false;
+let pollTimer = null;
+
+async function api(path, body) {
+  const options = { credentials: "same-origin", headers: { "X-Panel-Request": "1" } };
+  if (body !== undefined) {
+    options.method = "POST";
+    options.headers["Content-Type"] = "application/json";
+    options.body = JSON.stringify(body);
+  }
+  const response = await fetch(path, options);
+  let data = null;
+  if (response.status !== 204) {
+    try { data = await response.json(); } catch (_) { data = null; }
+  }
+  return { status: response.status, data };
+}
+
+function show(view) {
+  for (const name of ["login", "setup", "panel"]) $(name + "-view").hidden = name !== view;
+  $("logout").hidden = view !== "panel";
+  $("pill").hidden = view !== "panel";
+}
+
+function ago(seconds) {
+  if (seconds == null) return "never";
+  if (seconds < 3) return "just now";
+  if (seconds < 90) return Math.round(seconds) + " s ago";
+  if (seconds < 5400) return Math.round(seconds / 60) + " min ago";
+  if (seconds < 172800) return Math.round(seconds / 3600) + " h ago";
+  return Math.round(seconds / 86400) + " days ago";
+}
+
+function duration(seconds) {
+  if (seconds == null) return "–";
+  const d = Math.floor(seconds / 86400), h = Math.floor(seconds % 86400 / 3600), m = Math.floor(seconds % 3600 / 60);
+  if (d) return d + " d " + h + " h";
+  if (h) return h + " h " + m + " min";
+  return m + " min";
+}
+
+function wifi(rssi) {
+  if (rssi == null) return "–";
+  const quality = rssi >= -60 ? "good" : rssi >= -72 ? "fair" : "weak";
+  return quality + " (" + rssi + " dBm)";
+}
+
+function buildDevices() {
+  const box = $("devices");
+  for (const device of DEVICES) {
+    const button = document.createElement("button");
+    button.type = "button";
+    button.className = "device";
+    button.id = "device-" + device.id;
+    button.setAttribute("role", "switch");
+    button.setAttribute("aria-checked", "false");
+    button.innerHTML =
+      '<svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" ' +
+      'stroke-linejoin="round" aria-hidden="true">' + ICONS[device.icon] + "</svg>" +
+      '<span class="name"></span><span class="state">Off</span>';
+    button.querySelector(".name").textContent = device.name;
+    button.addEventListener("click", () => {
+      const on = button.getAttribute("aria-checked") !== "true";
+      sendRelay(device.id, on);
+    });
+    box.appendChild(button);
+  }
+}
+
+function render(status) {
+  lastStatus = status;
+  const pill = $("pill");
+  pill.textContent = status.online ? "Online" : "Offline";
+  pill.classList.toggle("online", status.online);
+  $("seen").textContent = ago(status.seconds_since_seen);
+  $("wifi").textContent = status.online ? wifi(status.wifi_rssi) : "–";
+  $("awake").textContent = status.awake == null ? "–" : status.awake ? "Awake" : "Asleep";
+  $("uptime").textContent = status.online ? duration(status.uptime_seconds) : "–";
+  $("firmware").textContent = status.firmware_version || "–";
+  $("offline-banner").hidden = status.online;
+
+  for (const device of DEVICES) {
+    const button = $("device-" + device.id);
+    const reported = status.relays ? status.relays[device.id] : false;
+    const pending = status.pending.relays[device.id];
+    const waiting = pending !== undefined && pending !== reported;
+    const shown = waiting ? pending : reported;
+    button.setAttribute("aria-checked", String(Boolean(shown)));
+    button.classList.toggle("waiting", waiting);
+    button.querySelector(".state").textContent = waiting
+      ? (pending ? "Turning on" : "Turning off")
+      : (reported ? "On" : "Off");
+  }
+
+  if (!volumeDragging) {
+    const volume = status.pending.volume ?? status.volume;
+    if (volume != null) {
+      $("volume").value = volume;
+      $("volume-value").textContent = volume + "%";
+    }
+  }
+}
+
+async function refresh() {
+  try {
+    const { status, data } = await api("/api/v1/panel/status");
+    if (status === 200) { show("panel"); render(data); }
+    else if (status === 401) show("login");
+    else if (status === 503) show("setup");
+  } catch (_) {
+    // Network hiccup: keep what is shown and try again on the next poll.
+  }
+}
+
+function schedule() {
+  clearTimeout(pollTimer);
+  if (document.visibilityState === "visible") pollTimer = setTimeout(async () => { await refresh(); schedule(); }, 2000);
+}
+
+async function act(path, body) {
+  $("action-error").textContent = "";
+  const { status, data } = await api(path, body);
+  if (status === 401) { show("login"); return; }
+  if (status !== 202) {
+    $("action-error").textContent = (data && data.detail && typeof data.detail === "string")
+      ? data.detail : "That didn't work (" + status + ").";
+  }
+  await refresh();
+}
+
+function sendRelay(relay, on) { act("/api/v1/panel/relays", { relay, on }); }
+
+$("all-on").addEventListener("click", () => sendRelay("all", true));
+$("all-off").addEventListener("click", () => sendRelay("all", false));
+
+const slider = $("volume");
+slider.addEventListener("input", () => { volumeDragging = true; $("volume-value").textContent = slider.value + "%"; });
+slider.addEventListener("change", async () => {
+  await act("/api/v1/panel/volume", { value: Number(slider.value) });
+  volumeDragging = false;
+});
+
+$("login-form").addEventListener("submit", async (event) => {
+  event.preventDefault();
+  const field = $("password");
+  $("login-error").textContent = "";
+  const { status, data } = await api("/api/v1/panel/login", { password: field.value });
+  if (status === 204) {
+    field.value = "";
+    await refresh();
+    return;
+  }
+  $("login-error").textContent =
+    status === 401 ? "Wrong password." :
+    status === 429 ? "Too many tries. Wait a few minutes, then try again." :
+    status === 503 ? "The panel password isn't set yet." :
+    ((data && typeof data.detail === "string") ? data.detail : "Login failed (" + status + ").");
+});
+
+$("logout").addEventListener("click", async () => {
+  await api("/api/v1/panel/logout", {});
+  show("login");
+});
+
+document.addEventListener("visibilitychange", () => { if (document.visibilityState === "visible") refresh(); schedule(); });
+
+buildDevices();
+refresh().then(schedule);
+</script>
+</body>
+</html>

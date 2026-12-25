@@ -1,13 +1,18 @@
 #include "speaker.h"
 
 #include <ESP_I2S.h>
+#include <Preferences.h>
 #include <math.h>
 
 namespace {
 
-// Software volume (0-1). Keeps the 4 ohm speaker from drawing enough current
-// to sag the USB 5 V supply and reset the board.
-constexpr float VOLUME = 0.5f;
+// Software volume (speakerSetVolume). The default, 50 %, keeps the 4 ohm
+// speaker from drawing enough current to sag the USB 5 V supply and reset the
+// board.
+constexpr const char* PREFS_NAMESPACE = "speaker";
+constexpr const char* PREFS_VOLUME_KEY = "volume";
+uint8_t volumePercent = SPEAKER_DEFAULT_VOLUME;
+float gain = SPEAKER_DEFAULT_VOLUME / 100.0f;
 constexpr size_t CHUNK_FRAMES = 256;
 constexpr uint32_t AMP_WAKE_MS = 10;
 constexpr uint32_t TAIL_SILENCE_MS = 60;  // flushes the DMA before shutdown
@@ -47,7 +52,7 @@ void stop(uint32_t sampleRateHz) {
 }
 
 int16_t scaled(float sample) {
-  return static_cast<int16_t>(constrain(sample * VOLUME, -32768.0f, 32767.0f));
+  return static_cast<int16_t>(constrain(sample * gain, -32768.0f, 32767.0f));
 }
 
 }  // namespace
@@ -55,6 +60,30 @@ int16_t scaled(float sample) {
 void speakerBegin() {
   pinMode(AMP_PIN_SD, OUTPUT);
   digitalWrite(AMP_PIN_SD, LOW);
+  Preferences prefs;
+  if (prefs.begin(PREFS_NAMESPACE, true)) {
+    volumePercent = min<uint8_t>(prefs.getUChar(PREFS_VOLUME_KEY, SPEAKER_DEFAULT_VOLUME), 100);
+    prefs.end();
+  }
+  gain = volumePercent / 100.0f;
+}
+
+void speakerSetVolume(uint8_t percent) {
+  percent = min<uint8_t>(percent, 100);
+  if (percent == volumePercent) {
+    return;
+  }
+  volumePercent = percent;
+  gain = percent / 100.0f;
+  Preferences prefs;
+  if (prefs.begin(PREFS_NAMESPACE, false)) {
+    prefs.putUChar(PREFS_VOLUME_KEY, percent);
+    prefs.end();
+  }
+}
+
+uint8_t speakerVolume() {
+  return volumePercent;
 }
 
 PlayResult speakerPlay(const int16_t* samples, size_t count, uint32_t sampleRateHz,
