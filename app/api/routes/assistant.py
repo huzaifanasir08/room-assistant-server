@@ -25,6 +25,7 @@ from app.services.assistant import (
     AssistantService,
     AssistantSessionNotFoundError,
     AssistantTimeoutError,
+    WakeWordMode,
 )
 
 router = APIRouter(prefix="/api/v1/assistant", tags=["assistant"])
@@ -51,9 +52,21 @@ async def assistant_turn(
     service: Annotated[AssistantService, Depends(get_assistant_service)],
     device_id: Annotated[str | None, Header(alias="X-Device-ID")] = None,
     session_id: Annotated[str | None, Header(alias="X-Session-ID")] = None,
+    wake_word: Annotated[str | None, Header(alias="X-Wake-Word")] = None,
 ) -> AssistantTurnResponse:
     authenticated_device_id = device_id or ""
     verify_device_credentials(authenticated_device_id, credentials, settings)
+
+    # X-Wake-Word: required -> reply only if the transcript opens with the wake
+    # phrase (a sleeping device); optional -> strip a leading wake phrase.
+    wake_word_mode: WakeWordMode = "off"
+    if wake_word is not None:
+        if wake_word not in ("required", "optional"):
+            raise HTTPException(
+                status_code=HTTPStatus.UNPROCESSABLE_ENTITY,
+                detail="X-Wake-Word must be 'required' or 'optional'",
+            )
+        wake_word_mode = "required" if wake_word == "required" else "optional"
 
     requested_session_id: UUID | None = None
     if session_id is not None:
@@ -75,6 +88,7 @@ async def assistant_turn(
             device_id=authenticated_device_id,
             audio=audio,
             requested_session_id=requested_session_id,
+            wake_word=wake_word_mode,
         )
     except AssistantBusyError as error:
         raise HTTPException(

@@ -126,3 +126,50 @@ VoiceCommandResult handleVoiceCommand(const String& text) {
   speakerBeep(on ? 1200 : 500, 150);
   return VoiceCommandResult::Executed;
 }
+
+namespace {
+
+constexpr size_t MAX_SLEEP_WORDS = 6;
+const char* const SLEEP_PHRASES[][3] = {{"go", "to", "sleep"}, {"sleep", "now", nullptr},
+                                        {"stop", "listening", nullptr}, {"good", "night", nullptr},
+                                        {"good", "bye", nullptr}};
+// A short utterance with one of these is enough: "goodbye", "sleep please".
+const char* const SLEEP_WORDS[] = {"goodbye", "bye", "sleep", "goodnight"};
+const char* const NOT_A_SLEEP_COMMAND[] = {"dont", "not", "never", "no", "cant", "wont",
+                                           "is", "are", "did", "do", "does", "why", "when",
+                                           "how", "what", "who", "if", "should", "can"};
+
+bool phraseAt(const String* words, size_t count, size_t start, const char* const (&phrase)[3]) {
+  for (size_t j = 0; j < 3 && phrase[j] != nullptr; ++j) {
+    if (start + j >= count || words[start + j] != phrase[j]) {
+      return false;
+    }
+  }
+  return true;
+}
+
+}  // namespace
+
+bool isSleepCommand(const String& text) {
+  String words[MAX_SLEEP_WORDS];
+  bool tooLong = false;
+  const size_t count = tokenize(text, words, MAX_SLEEP_WORDS, &tooLong);
+  if (count == 0 || tooLong) {
+    return false;
+  }
+  bool sleepWord = false;
+  for (size_t i = 0; i < count; ++i) {
+    if (contains(NOT_A_SLEEP_COMMAND, words[i])) {
+      return false;
+    }
+    sleepWord |= contains(SLEEP_WORDS, words[i]);
+  }
+  for (size_t i = 0; i < count; ++i) {
+    for (const auto& phrase : SLEEP_PHRASES) {
+      if (phraseAt(words, count, i, phrase)) {
+        return true;
+      }
+    }
+  }
+  return count <= 3 && sleepWord;
+}

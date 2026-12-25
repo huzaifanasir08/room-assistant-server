@@ -79,6 +79,7 @@ def post_turn(
     device_id: str | None = DEVICE_ID,
     content_type: str = "application/octet-stream",
     session_id: str | None = None,
+    wake_word: str | None = None,
 ) -> httpx.Response:
     async def send() -> httpx.Response:
         transport = httpx.ASGITransport(app=app)
@@ -87,6 +88,8 @@ def post_turn(
             base_url="http://testserver",
         ) as client:
             headers: dict[str, str] = {"Content-Type": content_type}
+            if wake_word is not None:
+                headers["X-Wake-Word"] = wake_word
             if token is not None:
                 headers["Authorization"] = f"Bearer {token}"
             if device_id is not None:
@@ -376,3 +379,116 @@ def test_speech_voice_is_loaded_once_and_reused(
         assert wav_data.startswith(b"RIFF")
 
     assert len(loads) == 1
+
+
+def use_transcript(
+    monkeypatch: pytest.MonkeyPatch, service: AssistantService, text: str
+) -> list[str]:
+    """Makes the mocked service hear `text`; returns the prompts sent to the model."""
+    prompts: list[str] = []
+
+    async def transcribe(_: bytes) -> str:
+        return text
+
+    async def generate_response(_: list[dict[str, str]], transcript: str) -> str:
+        prompts.append(transcript)
+        return f"Reply to: {transcript}"
+
+    monkeypatch.setattr(service, "_transcribe", transcribe)
+    monkeypatch.setattr(service, "_generate_response", generate_response)
+    return prompts
+
+
+@pytest.mark.parametrize(
+    ("text", "question"),
+    [
+        ("Alexa, what is the capital of France?", "what is the capital of France?"),
+        ("Okay, Alexa what time is it", "what time is it"),
+        ("Hey Neura, tell me a joke.", "tell me a joke."),
+        ("Hi Nora. Turn on the light.", "Turn on the light."),
+    ],
+)
+def test_wake_phrase_is_stripped_before_the_model_sees_it(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+    text: str,
+    question: str,
+) -> None:
+    prompts = use_transcript(monkeypatch, mocked_assistant, text)
+
+    response = post_turn(wake_word="required")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["processing_status"] == "completed"
+    assert data["recognized_text"] == question
+    assert prompts == [question]
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["What is the capital of France?", "Tell me more about the Alexa devices you know."],
+)
+def test_sleeping_device_gets_no_reply_without_the_wake_phrase(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+    text: str,
+) -> None:
+    prompts = use_transcript(monkeypatch, mocked_assistant, text)
+
+    response = post_turn(wake_word="required")
+
+    assert response.status_code == 200
+    data = response.json()
+    assert data["processing_status"] == "no_wake_word"
+    assert data["recognized_text"] == text
+    assert data["assistant_text"] is None
+    assert data["audio"] is None
+    assert prompts == []
+
+
+@pytest.mark.parametrize("mode", ["required", "optional"])
+def test_wake_phrase_alone_generates_no_reply(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+    mode: str,
+) -> None:
+    prompts = use_transcript(monkeypatch, mocked_assistant, "Alexa.")
+
+    response = post_turn(wake_word=mode)
+
+    assert response.status_code == 200
+    assert response.json()["processing_status"] == "wake_word_only"
+    assert prompts == []
+
+
+def test_awake_device_is_answered_without_the_wake_phrase(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    prompts = use_transcript(monkeypatch, mocked_assistant, "And what about Spain?")
+
+    response = post_turn(wake_word="optional")
+
+    assert response.status_code == 200
+    assert response.json()["processing_status"] == "completed"
+    assert prompts == ["And what about Spain?"]
+
+
+def test_no_wake_word_header_keeps_the_transcript_unchanged(
+    monkeypatch: pytest.MonkeyPatch,
+    mocked_assistant: AssistantService,
+) -> None:
+    prompts = use_transcript(monkeypatch, mocked_assistant, "Alexa.")
+
+    response = post_turn()
+
+    assert response.status_code == 200
+    assert response.json()["processing_status"] == "completed"
+    assert prompts == ["Alexa."]
+
+
+def test_invalid_wake_word_header_is_rejected(
+    mocked_assistant: AssistantService,
+) -> None:
+    assert post_turn(wake_word="sometimes").status_code == 422

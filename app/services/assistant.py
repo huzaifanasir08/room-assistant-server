@@ -2,6 +2,7 @@ import asyncio
 import io
 import json
 import logging
+import re
 import shutil
 import tempfile
 import threading
@@ -10,7 +11,7 @@ import wave
 from collections import OrderedDict
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 from uuid import UUID, uuid4
 
 import httpx
@@ -35,6 +36,30 @@ SYSTEM_PROMPT = (
     "Answer clearly and briefly. Do not claim to control devices or access "
     "live information. If unsure, say so."
 )
+
+
+# A wake phrase as Whisper tends to spell it: "Alexa" until the custom
+# "Hi Neura" wake word is trained, which Whisper spells several ways.
+WAKE_PHRASE = re.compile(
+    r"\b(alexa|(hi|hey|high|hay|hai)\W+(neura|nura|nora|neural|newra|noora|neera))\b\W*",
+    re.IGNORECASE,
+)
+MAX_WORDS_BEFORE_WAKE_PHRASE = 3  # "okay so Alexa, ..." still counts
+WakeWordMode = Literal["off", "required", "optional"]
+
+
+def split_wake_phrase(transcript: str) -> tuple[bool, str]:
+    """Returns whether a wake phrase opens the transcript and the text after it.
+
+    A wake phrase later in a sentence ("tell me about Alexa devices") does not
+    count.
+    """
+    match = WAKE_PHRASE.search(transcript)
+    if match is None:
+        return False, transcript
+    if len(re.findall(r"\w+", transcript[: match.start()])) > MAX_WORDS_BEFORE_WAKE_PHRASE:
+        return False, transcript
+    return True, transcript[match.end():].strip()
 
 
 class AssistantBusyError(Exception):
@@ -140,6 +165,7 @@ class AssistantService:
         device_id: str,
         audio: bytes,
         requested_session_id: UUID | None,
+        wake_word: WakeWordMode = "off",
     ) -> dict[str, Any]:
         # One turn at a time. A new turn from the device that owns the running
         # turn replaces it (the user asked something else); any other device
@@ -160,6 +186,7 @@ class AssistantService:
                     device_id=device_id,
                     audio=audio,
                     requested_session_id=requested_session_id,
+                    wake_word=wake_word,
                 )
             )
             self._current_turn = turn
@@ -182,6 +209,7 @@ class AssistantService:
         device_id: str,
         audio: bytes,
         requested_session_id: UUID | None,
+        wake_word: WakeWordMode = "off",
     ) -> dict[str, Any]:
         session_id, history = self._get_history(device_id, requested_session_id)
         started_at = time.monotonic()
@@ -191,6 +219,22 @@ class AssistantService:
             raise AssistantNoSpeechError
         if len(transcript) > MAX_TRANSCRIPT_CHARACTERS:
             raise AssistantNoSpeechError
+
+        if wake_word != "off":
+            heard_wake_phrase, question = split_wake_phrase(transcript)
+            status = None
+            if wake_word == "required" and not heard_wake_phrase:
+                status = "no_wake_word"
+            elif heard_wake_phrase and not question:
+                status = "wake_word_only"
+            if status is not None:
+                logger.info(
+                    "assistant turn ended status=%s transcription_ms=%d",
+                    status,
+                    transcription_ms,
+                )
+                return {"processing_status": status, "recognized_text": transcript}
+            transcript = question
 
         started_at = time.monotonic()
         assistant_text = await self._generate_response(history, transcript)

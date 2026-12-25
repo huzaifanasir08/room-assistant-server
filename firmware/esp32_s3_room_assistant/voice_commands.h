@@ -16,3 +16,8 @@ enum class VoiceCommandResult { None, Executed, Ambiguous };
 // confirmation beep. Prints exactly one of "Command executed: ...",
 // "Ambiguous command: ..." or "No voice command." so callers can tell.
 VoiceCommandResult handleVoiceCommand(const String& text);
+
+// True for a fixed sleep phrase such as "go to sleep", "stop listening",
+// "goodbye" or "good night". Questions and negations ("why do you sleep?",
+// "don't go to sleep") never count.
+bool isSleepCommand(const String& text);

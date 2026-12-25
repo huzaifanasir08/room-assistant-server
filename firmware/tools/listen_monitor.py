@@ -6,8 +6,9 @@ can hold the port):
     python listen_monitor.py                  # auto-detect port, start listening
     python listen_monitor.py --port COM8 --no-listen
 
-It turns on the firmware's "send recordings to PC" mode ('d') and hands-free
-listening ('t'), prints everything the ESP32 prints, and saves each utterance
+It turns on the firmware's "send recordings to PC" mode ('d') and makes sure
+hands-free listening ('t', on at boot since firmware 0.8.0) is on, prints
+everything the ESP32 prints, and saves each utterance
 to the recordings folder as utterance_<time>.wav. Keys you type (t, s, m, x, ...)
 are sent to the ESP32 as commands. Ctrl+C quits.
 Requires: pyserial (pip install pyserial); firmware 0.3.1 or newer.

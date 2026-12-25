@@ -105,7 +105,24 @@ X-Session-ID: <session UUID returned by an earlier turn>
 ```
 
 Omit `X-Session-ID` to start a new session. The response's `session_id` is
-device-bound and can be sent on the next turn. Example:
+device-bound and can be sent on the next turn.
+
+Optional wake word header, used by the firmware's always-on microphone:
+
+```text
+X-Wake-Word: required | optional
+```
+
+With `required` (the device is asleep), a reply is generated only when the
+transcript opens with the wake phrase ("Alexa", or "Hi/Hey Neura"; at most
+three words may come before it). Otherwise the answer is 200 with
+`processing_status: "no_wake_word"` and only `recognized_text`, so background
+speech costs a transcription but no reply. With `optional` (the device is
+awake) a leading wake phrase is removed and anything else is answered as usual.
+In both modes, the wake phrase alone answers `processing_status:
+"wake_word_only"`. A wake phrase followed by a question is answered with the
+wake phrase removed from `recognized_text` and from the text the model sees.
+Without the header the transcript is used unchanged. Example:
 
 ```sh
 curl --fail-with-body \
@@ -197,10 +214,18 @@ systemctl reload nginx
 
 The firmware in
 [firmware/esp32_s3_room_assistant/](firmware/esp32_s3_room_assistant/)
-(v0.5.0) keeps the heartbeat and test-message requests and adds INMP441 capture.
-Over the serial monitor, `t` turns on hands-free listening (it waits for speech,
-records until a pause, sends the utterance to `/api/v1/assistant/turn` and
-prints what it heard and the reply), `m` toggles a level meter, `r` records 5
+(v0.8.0) keeps the heartbeat and test-message requests and listens with the
+INMP441 from boot. After a 1-second noise measurement (stay quiet) it waits
+for speech, records until a pause, and sends the utterance to
+`/api/v1/assistant/turn`. It starts asleep: only an utterance that opens with
+"Alexa" is answered, either "Alexa, what time is it?" in one breath or "Alexa"
+followed by the question. Awake, every utterance is answered until you say
+"go to sleep" (also "stop listening", "goodbye", "good night"), or a minute
+passes without a question. The wake word is matched in the transcript on the
+server (`X-Wake-Word`), so it needs no model on the board, and the board does
+not listen while it waits for the server or plays a reply. Over the serial
+monitor, `t` turns listening off and on, `a` turns the wake word off (every
+utterance answered) and on, `m` toggles a level meter, `r` records 5
 seconds and prints sample, duration, byte and RMS figures, and `s` records 5
 seconds and sends it. `x`, `w`, `p` and `l` are microphone diagnostics; `w`
 pairs with [firmware/tools/capture_wav.py](firmware/tools/capture_wav.py) to

@@ -139,12 +139,31 @@ void printTurnSuccess(const String& body, TurnResult* result) {
     return;
   }
 
-  Serial.println("----------------------------------------");
-  Serial.printf("You said:   \"%s\"\n", document["recognized_text"].as<const char*>());
-  Serial.printf("Assistant:  %s\n", document["assistant_text"].as<const char*>());
-  Serial.println("----------------------------------------");
+  result->status = document["processing_status"] | "";
   result->recognizedText = document["recognized_text"] | "";
   result->audioPath = document["audio"]["url"] | "";
+
+  if (result->status == "no_wake_word") {
+    Serial.printf("Heard \"%s\" (asleep: start with the wake word)\n",
+                  result->recognizedText.c_str());
+    return;
+  }
+  if (result->status == "wake_word_only") {
+    Serial.println("Heard the wake word.");
+    return;
+  }
+  Serial.println("----------------------------------------");
+  Serial.printf("You said:   \"%s\"\n", result->recognizedText.c_str());
+  Serial.printf("Assistant:  %s\n", document["assistant_text"] | "");
+  Serial.println("----------------------------------------");
+}
+
+const char* wakeWordHeader(WakeWord wakeWord) {
+  switch (wakeWord) {
+    case WakeWord::Required: return "required";
+    case WakeWord::Optional: return "optional";
+    default: return nullptr;
+  }
 }
 
 struct WavInfo {
@@ -270,7 +289,8 @@ int postJson(const char* path, const String& payload) {
   return statusCode;
 }
 
-int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result) {
+int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result,
+                      WakeWord wakeWord) {
   TurnResult ignored;
   if (result == nullptr) {
     result = &ignored;
@@ -286,6 +306,9 @@ int postAssistantTurn(const int16_t* pcm, size_t bytes, TurnResult* result) {
   http.setTimeout(TURN_RESPONSE_TIMEOUT_MS);
   addDeviceAuthHeaders(http);
   http.addHeader("Content-Type", "application/octet-stream");
+  if (const char* mode = wakeWordHeader(wakeWord)) {
+    http.addHeader("X-Wake-Word", mode);
+  }
 
   Serial.printf("Uploading %u bytes to /api/v1/assistant/turn...\n",
                 static_cast<unsigned>(bytes));

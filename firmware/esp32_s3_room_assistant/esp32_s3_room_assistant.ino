@@ -15,7 +15,7 @@
 // Arduino IDE board settings: ESP32S3 Dev Module, Flash Size 16MB,
 // PSRAM "OPI PSRAM", USB CDC On Boot "Enabled".
 
-constexpr const char* FIRMWARE_VERSION = "0.7.0";
+constexpr const char* FIRMWARE_VERSION = "0.8.0";
 
 constexpr unsigned long WIFI_RETRY_MS = 10000;
 constexpr unsigned long CLOCK_RETRY_MS = 60000;
@@ -25,6 +25,9 @@ constexpr unsigned long CONNECT_TIMEOUT_MS = 15000;
 constexpr unsigned long NTP_TIMEOUT_MS = 15000;
 constexpr uint32_t RECORD_SECONDS = 5;
 constexpr uint32_t METER_INTERVAL_MS = 250;
+// Awake mode ends after this long without a question.
+constexpr unsigned long AWAKE_TIMEOUT_MS = 60000;
+constexpr const char* WAKE_WORD_NAME = "Alexa";
 
 // Declared before any function so the IDE's generated prototypes can use it.
 enum class RecordAction { StatsOnly, Upload, DumpToSerial };
@@ -44,6 +47,14 @@ unsigned long lastWifiAttempt = 0;
 unsigned long lastClockAttempt = 0;
 unsigned long lastTestAttempt = 0;
 unsigned long lastHeartbeat = 0;
+
+// The ESP32 microphone listens from boot. Asleep, only an utterance that opens
+// with the wake word is answered ("Alexa, what time is it?" or just "Alexa").
+// Awake, every utterance is a question until "go to sleep" or a minute of
+// silence. 'a' turns the wake word off: then every utterance is answered.
+bool wakeWordEnabled = true;
+bool assistantAwake = false;
+unsigned long lastQuestionAt = 0;
 
 bool connectToWifi() {
   if (WiFi.status() == WL_CONNECTED) {
@@ -118,7 +129,9 @@ void sendHeartbeat() {
 
 void printHelp() {
   Serial.println("Commands:");
-  Serial.println("  t  hands-free listening on/off: speak, it prints what it heard");
+  Serial.println("  t  listening with the ESP32 mic on/off (on at boot)");
+  Serial.printf("  a  wake word on/off (on: say \"%s\" first; off: every utterance is answered)\n",
+                WAKE_WORD_NAME);
   Serial.println("  d  send each recording to the PC as audio (use tools/listen_monitor.py)");
   Serial.println("  b  speaker test beep");
   Serial.println("  c light <on|off|toggle>   c status   c polarity <low|high>");
@@ -136,17 +149,80 @@ void printHelp() {
   Serial.println("  h  this help");
 }
 
+void printListeningState() {
+  if (!wakeWordEnabled) {
+    Serial.println("Listening: every utterance is answered (wake word off).");
+  } else if (assistantAwake) {
+    Serial.println("Awake: ask anything. Say \"go to sleep\" when you are done.");
+  } else {
+    Serial.printf("Sleeping: say \"%s\" to wake me.\n", WAKE_WORD_NAME);
+  }
+}
+
+void wakeUp() {
+  assistantAwake = true;
+  lastQuestionAt = millis();
+  printListeningState();
+  speakerBeep(1000, 120);
+}
+
+void goToSleep(const char* reason) {
+  assistantAwake = false;
+  Serial.printf("Going to sleep (%s).\n", reason);
+  printListeningState();
+  speakerBeep(500, 150);
+}
+
+void startListening() {
+  meterEnabled = false;
+  if (listenStart()) {
+    assistantAwake = false;
+    printListeningState();
+  }
+}
+
 // A recognized device command is executed locally instead of playing the
 // language model's reply, which knows nothing about the relays.
-void sendTurnAndPlayReply(const int16_t* pcm, size_t sampleCount) {
-  TurnResult result;
-  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result) != 200) {
-    return;
-  }
+void actOnReply(const TurnResult& result) {
   if (handleVoiceCommand(result.recognizedText) == VoiceCommandResult::None &&
       result.audioPath.length() > 0) {
     playReplyAudio(result.audioPath, stopRequested);
   }
+}
+
+void sendTurnAndPlayReply(const int16_t* pcm, size_t sampleCount) {
+  TurnResult result;
+  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result) == 200) {
+    actOnReply(result);
+  }
+}
+
+// One utterance from hands-free listening, handled by the sleep/awake state.
+void answerUtterance(const int16_t* pcm, size_t sampleCount) {
+  WakeWord wakeWord = WakeWord::Off;
+  if (wakeWordEnabled) {
+    wakeWord = assistantAwake ? WakeWord::Optional : WakeWord::Required;
+  }
+  TurnResult result;
+  if (postAssistantTurn(pcm, sampleCount * sizeof(int16_t), &result, wakeWord) != 200 ||
+      result.status == "no_wake_word") {
+    return;
+  }
+  if (result.status == "wake_word_only") {
+    wakeUp();
+    return;
+  }
+  if (wakeWordEnabled) {
+    if (!assistantAwake) {
+      wakeUp();  // "Alexa, <question>" in one breath
+    }
+    if (isSleepCommand(result.recognizedText)) {
+      goToSleep("you asked");
+      return;
+    }
+  }
+  actOnReply(result);
+  lastQuestionAt = millis();
 }
 
 String readCommandLine() {
@@ -222,7 +298,7 @@ void handleUtterance(const int16_t* pcm, size_t sampleCount) {
     Serial.println("Not sent: waiting for Wi-Fi (and clock sync for HTTPS).");
     return;
   }
-  sendTurnAndPlayReply(pcm, sampleCount);
+  answerUtterance(pcm, sampleCount);
   Serial.println("Listening...");
 }
 
@@ -243,9 +319,14 @@ void handleSerialCommands() {
         if (listenActive()) {
           listenStop();
         } else {
-          meterEnabled = false;
-          listenStart();
+          startListening();
         }
+        break;
+      case 'a':
+        wakeWordEnabled = !wakeWordEnabled;
+        assistantAwake = false;
+        Serial.printf("Wake word %s.\n", wakeWordEnabled ? "on" : "off");
+        printListeningState();
         break;
       case 'm':
         if (listenActive()) {
@@ -338,8 +419,10 @@ void setup() {
   WiFi.persistent(false);
   WiFi.setAutoReconnect(true);
 
-  micBegin();
   printHelp();
+  if (micBegin()) {
+    startListening();
+  }
 }
 
 void loop() {
@@ -361,6 +444,9 @@ void loop() {
     // Network requests would stall the microphone mid-sentence.
     if (listenCapturing()) {
       return;
+    }
+    if (wakeWordEnabled && assistantAwake && millis() - lastQuestionAt >= AWAKE_TIMEOUT_MS) {
+      goToSleep("no question for a minute");
     }
   }
 

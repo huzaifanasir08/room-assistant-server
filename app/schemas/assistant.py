@@ -13,9 +13,12 @@ class AssistantAudioReference(BaseModel):
 
 
 class AssistantTurnResponse(BaseModel):
-    processing_status: Literal["completed"]
-    session_id: UUID
-    turn_id: UUID
+    # "completed" carries a reply. With an X-Wake-Word header, "no_wake_word"
+    # (wake word required but not heard) and "wake_word_only" (nothing after
+    # it) carry only the recognized text: no reply was generated.
+    processing_status: Literal["completed", "no_wake_word", "wake_word_only"]
+    session_id: UUID | None = None
+    turn_id: UUID | None = None
     recognized_text: str
-    assistant_text: str
-    audio: AssistantAudioReference
+    assistant_text: str | None = None
+    audio: AssistantAudioReference | None = None
